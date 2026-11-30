@@ -45,6 +45,16 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
         """Return a list of supported languages."""
         return MATCH_ALL
 
+    async def async_added_to_hass(self) -> None:
+        """Register this entity as a conversation agent."""
+        await super().async_added_to_hass()
+        conversation.async_set_agent(self.hass, self.entry, self)
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Unregister this entity as a conversation agent."""
+        conversation.async_unset_agent(self.hass, self.entry)
+        await super().async_will_remove_from_hass()
+
     @property
     def extra_state_attributes(self):
         """Return state attributes."""

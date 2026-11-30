@@ -1,7 +1,8 @@
 {
   "domain": "conversation_assistant",
   "name": "语音小助手",
-  "version": "2026.11.16",
+  "version": "2026.11.30",
+  "minimum_ha_version": "2026.11.3",
   "config_flow": true,
   "documentation": "https://github.com/shaonianzhentan/conversation",
   "requirements": [
