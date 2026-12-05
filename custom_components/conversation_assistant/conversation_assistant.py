@@ -149,8 +149,8 @@ class ConversationAssistant():
         self.last_error = ''
         self.last_source = 'rules'
 
-    # Voice service processing
-    async def async_process(self, text, conversation_id=None):
+    # 本地规则链：命中就返回，全不命中返回 None
+    async def async_rules(self, text):
         self.last_source = 'rules'
         # update cache data
         result = await self.semantic.update(text)
@@ -318,9 +318,43 @@ class ConversationAssistant():
         if result is not None:
             return self.intent_result(result)
 
-        # Call chat robot
+        # 规则全不命中，交给聊天引擎（async_process 里统一处理）
+        return None
+
+    # Voice service processing
+    async def async_process(self, text, conversation_id=None):
+        intent_response = await self.async_rules(text)
+        if intent_response is not None:
+            return intent_response
+        return await self.async_chat_only(text, conversation_id)
+
+    # 只跑聊天引擎（规则已经跑过、且全不命中时用）
+    async def async_chat_only(self, text, conversation_id=None):
         message = await self.chat_robot(text, conversation_id)
         return self.intent_result(message)
+
+    @property
+    def can_stream(self):
+        """只有启用了网页引擎才走流式，默认引擎保持原样。"""
+        return self.web_assistant is not None
+
+    async def async_stream_reply(self, text, conversation_id=None):
+        """流式答案：逐段产出增量文本。失败时写 last_error，让调用方决定是否降级。"""
+        if self.web_assistant is None:
+            return
+        try:
+            async for delta in self.web_assistant.async_chat_stream(
+                provider=self.chat_provider,
+                conversation_id=conversation_id,
+                text=text,
+                prompt=self.chat_prompt,
+            ):
+                yield delta
+            self.last_error = ''
+            self.last_source = self.chat_provider
+        except Exception as e:  # noqa: BLE001 - 流式失败也要能记录并降级
+            self.last_error = f'{type(e).__name__}: {e}'
+            _LOGGER.warning('网页助手流式失败：%s', e)
 
     async def activate_match(self, text):
         entities = self.semantic.entities

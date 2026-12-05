@@ -3,10 +3,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.components import conversation
 from homeassistant.const import MATCH_ALL
+import logging
 
 from .entity_assistant import EntityAssistant
 from .conversation_assistant import ConversationAssistant
 from .manifest import manifest
+
+_LOGGER = logging.getLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -36,6 +39,7 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
         self._attr_supported_features = (
                 conversation.ConversationEntityFeature.CONTROL
             )
+        self._attr_supports_streaming = True
         self.entity_assistant = EntityAssistant(hass, entry.options)
         self._last_text = ''
         self._last_reply = ''
@@ -98,7 +102,20 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
                 'entities': entities
             })
         else:
-            intent_response = await conversation_assistant.async_process(text, conversation_id)
+            # 本地规则单独跑一遍：命中就走原来的 IntentResponse 路径
+            rules_response = await conversation_assistant.async_rules(text)
+            if rules_response is not None:
+                intent_response = rules_response
+            elif conversation_assistant.can_stream:
+                streamed_result = await self._async_stream_answer(
+                    user_input, text, conversation_id, chat_log, conversation_assistant
+                )
+                if streamed_result is not None:
+                    return streamed_result
+                # 流式一个字都没出来，退回非流式（内部会走内置兜底）
+                intent_response = await conversation_assistant.async_chat_only(text, conversation_id)
+            else:
+                intent_response = await conversation_assistant.async_chat_only(text, conversation_id)
 
         speech = intent_response.speech.get('plain')
         if speech is not None:
@@ -108,6 +125,46 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
 
         return conversation.ConversationResult(
             response=intent_response,
+            conversation_id=conversation_id,
+            continue_conversation=False,
+        )
+
+    async def _async_stream_answer(
+        self,
+        user_input: conversation.ConversationInput,
+        text: str,
+        conversation_id: str,
+        chat_log: conversation.ChatLog,
+        conversation_assistant: ConversationAssistant,
+    ) -> conversation.ConversationResult | None:
+        """把网页助手的分片喂给 ChatLog。一个字都没出来就返回 None，让上层降级。"""
+        emitted = False
+
+        async def stream():
+            nonlocal emitted
+            yield {'role': 'assistant'}
+            async for delta in conversation_assistant.async_stream_reply(text, conversation_id):
+                emitted = True
+                yield {'content': delta}
+
+        try:
+            async for _content in chat_log.async_add_delta_content_stream(self.entity_id, stream()):
+                pass
+        except Exception:  # noqa: BLE001 - 流式中途失败也要能收尾
+            _LOGGER.exception('流式回答失败')
+            if not emitted:
+                return None
+
+        last = chat_log.content[-1] if chat_log.content else None
+        self._last_reply = getattr(last, 'content', '') or ''
+        self._last_text = text
+        self.async_write_ha_state()
+
+        builder = getattr(conversation, 'async_get_result_from_chat_log', None)
+        if builder is not None:
+            return builder(user_input, chat_log)
+        return conversation.ConversationResult(
+            response=conversation_assistant.intent_result(self._last_reply),
             conversation_id=conversation_id,
             continue_conversation=False,
         )

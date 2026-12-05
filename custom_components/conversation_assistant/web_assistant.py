@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from collections.abc import AsyncGenerator
 
 from aiohttp import ClientError, ClientTimeout
 
@@ -151,6 +153,67 @@ class WebAssistant:
                     raise WebAssistantError('网页助手返回了空内容')
                 _LOGGER.debug('网页助手回复 %s 字（%s）', len(reply), provider)
                 return reply
+        except WebAssistantError:
+            raise
+        except (ClientError, asyncio.TimeoutError) as err:
+            raise WebAssistantError(f'请求加载项失败：{err}') from err
+
+    async def async_chat_stream(
+        self,
+        provider: str,
+        conversation_id: str | None,
+        text: str,
+        prompt: str = '',
+        timeout: int = CHAT_TIMEOUT,
+    ) -> AsyncGenerator[str, None]:
+        """流式对话：逐段 yield 增量文本，用完即止。"""
+        await self.async_health()
+        payload = {
+            'site': provider,
+            'conversation_id': conversation_id or 'default',
+            'text': text,
+            'prompt': prompt or '',
+            'timeout': int(timeout),
+            'stream': True,
+        }
+        try:
+            async with self._session().post(
+                f'{self.base_url}/api/assistant/chat',
+                json=payload,
+                timeout=ClientTimeout(total=None, sock_read=timeout + 10),
+            ) as response:
+                if response.status != 200:
+                    body = await response.text()
+                    raise WebAssistantError(f'HTTP {response.status}: {body[:200]}')
+                event = ''
+                while True:
+                    raw = await response.content.readline()
+                    if not raw:
+                        break
+                    line = raw.decode('utf-8', 'ignore').strip()
+                    if not line:
+                        event = ''
+                        continue
+                    if line.startswith(':'):
+                        # SSE 心跳
+                        continue
+                    if line.startswith('event:'):
+                        event = line[6:].strip()
+                        continue
+                    if not line.startswith('data:'):
+                        continue
+                    try:
+                        data = json.loads(line[5:].strip() or '{}')
+                    except ValueError:
+                        continue
+                    if event == 'delta':
+                        chunk = str(data.get('text') or '')
+                        if chunk:
+                            yield chunk
+                    elif event == 'done':
+                        return
+                    elif event == 'error':
+                        raise WebAssistantError(str(data.get('error') or '网页助手流式失败'))
         except WebAssistantError:
             raise
         except (ClientError, asyncio.TimeoutError) as err:
