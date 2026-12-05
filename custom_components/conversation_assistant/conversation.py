@@ -58,9 +58,13 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
     @property
     def extra_state_attributes(self):
         """Return state attributes."""
+        assistant = self.hass.data.get(manifest.domain)
         return {
             'last_text': self._last_text,
             'reply': self._last_reply,
+            'chat_provider': getattr(assistant, 'chat_provider', 'default'),
+            'chat_source': getattr(assistant, 'last_source', ''),
+            'chat_error': getattr(assistant, 'last_error', ''),
         }
 
     async def _async_handle_message(
@@ -94,7 +98,7 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
                 'entities': entities
             })
         else:
-            intent_response = await conversation_assistant.async_process(text)
+            intent_response = await conversation_assistant.async_process(text, conversation_id)
 
         speech = intent_response.speech.get('plain')
         if speech is not None:
