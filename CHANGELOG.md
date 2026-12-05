@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-05 21:20 2026.12.5.4：修流式空产出导致的 “Last content … not an AssistantContent”
+- 原因：网页助手失败时会静默结束（错误只写进 `last_error`，不抛出），流式一个 delta 都没产出；`_async_stream_answer` 却在异常分支里才做“零产出就降级”的判断，于是继续调 `async_get_result_from_chat_log`，chat_log 末尾仍是用户消息，HA 直接报 `Last content in chat log is not an AssistantContent`，整轮没有回复。
+- 改动：`conversation.py` 把 `if not emitted: return None` 移到 `try/except` 之后，无论正常结束还是异常结束，只要没产出内容就降级到非流式（内部再走内置兜底），不再取空 chat_log。
+- 验证：`python -m py_compile` 通过；路径推演：网页助手失败 → 流式零产出 → 返回 None → 非流式 → 再失败 → 海尔兜底，全程不再触发该异常。
+- 备份：改动前 `cd4222d`（2026.12.5.3）。
+
 ## 2026-12-05 20:10 2026.12.5.3：更换品牌图标与 logo
 - 原因：原 `brand/` 图（蓝色麦克风 + 绿色气泡）观感粗糙，与集成整体视觉不匹配。
 - 改动：

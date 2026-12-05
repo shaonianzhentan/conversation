@@ -152,8 +152,13 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
                 pass
         except Exception:  # noqa: BLE001 - 流式中途失败也要能收尾
             _LOGGER.exception('流式回答失败')
-            if not emitted:
-                return None
+
+        # 一个字都没流出来（网页助手失败时会静默结束），必须自己降级，
+        # 否则 chat_log 末尾还是用户消息，取结果时会报
+        # “Last content in chat log is not an AssistantContent”。
+        if not emitted:
+            _LOGGER.debug('流式没有产出内容，降级到非流式兜底')
+            return None
 
         last = chat_log.content[-1] if chat_log.content else None
         self._last_reply = getattr(last, 'content', '') or ''
