@@ -4,7 +4,6 @@ from homeassistant.helpers import template, intent
 from .semantic import Semantic
 from .haier import async_haier_robot
 from .manifest import manifest
-from .web_assistant import DEFAULT_PROMPTS, PROVIDER_SITES, WebAssistant
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -136,22 +135,8 @@ class ConversationAssistant():
         self.hass = hass
         self.semantic = Semantic(hass)
 
-        # 聊天引擎：default（内置兜底） / doubao / yuanbao
-        options = entry.options
-        self.chat_provider = options.get('chat_provider', 'default')
-        self.chat_mode = options.get('chat_mode', 'voice')
-        self.chat_prompt = (options.get('chat_prompt') or '').strip() or DEFAULT_PROMPTS.get(
-            self.chat_mode, DEFAULT_PROMPTS['voice'])
-        self.vault_port = int(options.get('vault_port', 8765) or 8765)
-        self.web_assistant = None
-        if self.chat_provider in PROVIDER_SITES:
-            self.web_assistant = WebAssistant(hass, self.vault_port)
-        self.last_error = ''
-        self.last_source = 'rules'
-
-    # 本地规则链：命中就返回，全不命中返回 None
-    async def async_rules(self, text):
-        self.last_source = 'rules'
+    # Voice service processing
+    async def async_process(self, text):
         # update cache data
         result = await self.semantic.update(text)
         if result is not None:
@@ -318,43 +303,9 @@ class ConversationAssistant():
         if result is not None:
             return self.intent_result(result)
 
-        # 规则全不命中，交给聊天引擎（async_process 里统一处理）
-        return None
-
-    # Voice service processing
-    async def async_process(self, text, conversation_id=None):
-        intent_response = await self.async_rules(text)
-        if intent_response is not None:
-            return intent_response
-        return await self.async_chat_only(text, conversation_id)
-
-    # 只跑聊天引擎（规则已经跑过、且全不命中时用）
-    async def async_chat_only(self, text, conversation_id=None):
-        message = await self.chat_robot(text, conversation_id)
+        # Call chat robot
+        message = await self.chat_robot(text)
         return self.intent_result(message)
-
-    @property
-    def can_stream(self):
-        """只有启用了网页引擎才走流式，默认引擎保持原样。"""
-        return self.web_assistant is not None
-
-    async def async_stream_reply(self, text, conversation_id=None):
-        """流式答案：逐段产出增量文本。失败时写 last_error，让调用方决定是否降级。"""
-        if self.web_assistant is None:
-            return
-        try:
-            async for delta in self.web_assistant.async_chat_stream(
-                provider=self.chat_provider,
-                conversation_id=conversation_id,
-                text=text,
-                prompt=self.chat_prompt,
-            ):
-                yield delta
-            self.last_error = ''
-            self.last_source = self.chat_provider
-        except Exception as e:  # noqa: BLE001 - 流式失败也要能记录并降级
-            self.last_error = f'{type(e).__name__}: {e}'
-            _LOGGER.warning('网页助手流式失败：%s', e)
 
     async def activate_match(self, text):
         entities = self.semantic.entities
@@ -694,27 +645,8 @@ class ConversationAssistant():
         return text.strip(' 。，、＇：∶；?‘’“”〝〞ˆˇ﹕︰﹔﹖﹑·¨….¸;！´？！～—ˉ｜‖＂〃｀@﹫¡¿﹏﹋﹌︴々﹟#﹩$﹠&﹪%*﹡﹢﹦﹤‐￣¯―﹨ˆ˜﹍﹎+=<­­＿_-\ˇ~﹉﹊（）〈〉‹›﹛﹜『』〖〗［］《》〔〕{}「」【】︵︷︿︹︽_﹁﹃︻︶︸﹀︺︾ˉ﹂﹄︼')
 
     # Chat robot
-    async def chat_robot(self, text, conversation_id=None):
-        # 规则全不命中时，才走配置的聊天引擎
-        if self.web_assistant is not None:
-            try:
-                reply = await self.web_assistant.async_chat(
-                    provider=self.chat_provider,
-                    conversation_id=conversation_id,
-                    text=text,
-                    prompt=self.chat_prompt,
-                )
-                if reply:
-                    self.last_error = ''
-                    self.last_source = self.chat_provider
-                    return reply
-                self.last_error = '网页助手返回了空内容'
-            except Exception as e:  # noqa: BLE001 - 任何失败都要能降级
-                self.last_error = f'{type(e).__name__}: {e}'
-                _LOGGER.warning('网页助手失败，回退内置兜底：%s', e)
-
+    async def chat_robot(self, text):
         message = "语音小助手无法识别这个命令"
-        self.last_source = 'fallback'
         try:
             # 海尔机器人
             result = await self.haier_robot(text)

@@ -1,5 +1,16 @@
 # 变更记录
 
+## 2026-12-05 21:45 2026.12.5.6：移除网页对话引擎（豆包 / 元宝），回归纯本地规则
+- 原因：元宝账号直连测试中被风控封停（`401 code 23000`、页面变「未登录」）；豆包网页接口同样依赖真实设备参数与登录态，风险与收益不划算。用户决定不再用网页登录态当对话引擎，「元宝跟豆包都删掉」。
+- 改动（等价回退到引引擎之前的 2026.11.30 形态，只保留品牌图标）：
+  - `config_flow.py`、`conversation_assistant.py`、`conversation.py`、`translations/en.json`、`README.md` 恢复为 `37dbf22`（2026.11.30）版本：删掉「聊天引擎」选项页、`chat_provider` 相关分支、`supports_streaming` 的网页流式路径，回复重新走内置规则 / 海尔机器人。
+  - 删除 `web_assistant.py`（加载项 HTTP 客户端）。
+  - 删除 `translations/zh-Hans.json`（该文件是引擎版本才新增的，回到只保留 `en.json`；`en.json` 内容本身是中文，界面语言不受影响）。
+  - `manifest.json`：2026.12.5.4 → 2026.12.5.6。
+  - 上一轮未提交的 `web_direct.py`（元宝直连）与所有工作区改动已回滚。
+- 验证：`python -m py_compile`（config_flow / conversation_assistant / conversation）通过；manifest 与 `en.json` 解析通过、manifest 无 BOM；组件目录 grep `web_assistant|WebAssistant|chat_provider|doubao|豆包|元宝|yuanbao|vault` 零命中。
+- 备份：改动前 `f7e9f81`（2026.12.5.4）。
+
 ## 2026-12-05 21:20 2026.12.5.4：修流式空产出导致的 “Last content … not an AssistantContent”
 - 原因：网页助手失败时会静默结束（错误只写进 `last_error`，不抛出），流式一个 delta 都没产出；`_async_stream_answer` 却在异常分支里才做“零产出就降级”的判断，于是继续调 `async_get_result_from_chat_log`，chat_log 末尾仍是用户消息，HA 直接报 `Last content in chat log is not an AssistantContent`，整轮没有回复。
 - 改动：`conversation.py` 把 `if not emitted: return None` 移到 `try/except` 之后，无论正常结束还是异常结束，只要没产出内容就降级到非流式（内部再走内置兜底），不再取空 chat_log。
