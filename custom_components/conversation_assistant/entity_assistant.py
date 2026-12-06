@@ -244,7 +244,9 @@ class EntityAssistant:
             if time_text.count(':') == 1:
                 time_text = time_text.replace(':', '点')
 
-            result = get_calendar_datetime(time_text)
+            # 识别库是同步实现，放到 executor 里跑，避免阻塞事件循环
+            result = await self.hass.async_add_executor_job(
+                get_calendar_datetime, time_text)
             if result is not None:
                 start_date_time, end_date_time = result
                 if start_date_time is None:

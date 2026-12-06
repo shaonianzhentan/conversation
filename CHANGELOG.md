@@ -6,7 +6,7 @@
   - P0：`wechat_match` 的 `vars` → `var_str`；`call_service` 改用 `hass.async_create_task(... async_call(..., blocking=True))`；`template()` 改 async，按 `inspect.isawaitable` 兼容新旧 `async_render`；`util_recognizer` 的 duration 分支先得到 datetime 再格式化，时间比较改为 datetime 比较；`semantic` 的 `find_entity/find_entity_multiple/find_entity_name/find_entity_like/find_area/findAll_entity` 全链路空值防护；`__init__.py` 卸载改 `hass.data.pop(..., None)` 且仅卸载成功才清理；`conversation.py` 对 `states.get()`、`speech`、`hass.data` 缺失做防护。
   - 解析：颜色词按长度倒序（「深蓝色」不再被「蓝色」抢先）；音量类指令提前到「播放」之前；区域名按长度倒序并用 `re.escape` 构造交替；`create_matcher` 对普通片段 `re.escape` 并加 `lru_cache`；天气改走 `weather.get_forecasts`（保留 `forecast` 属性兜底），只播今天+明后两天。
   - 体验：回复里的英文 domain 换成中文（灯/窗帘/门锁…）；语音回复超过 160 字在标点处截断；新增追问「再亮一点 / 再暗一点 / 关掉它」（记住上一轮实际控制的实体）；脚本回复改用实体名。
-  - 资源：TTS / 海尔统一用 `async_get_clientsession` + 显式超时 + 状态码与异常处理；海尔 `userId/deviceId` 提到集成选项（留空用内置默认值）；新增 `diagnostics.py`（凭据打码）。
+  - 资源：TTS / 海尔统一用 `async_get_clientsession` + 显式超时 + 状态码与异常处理；海尔 `userId/deviceId` 提到集成选项（留空用内置默认值）；`ms_recognizers_suite` 同步解析移入 executor；新增 `diagnostics.py`（凭据打码）。
   - 工程：`config_flow.py` 去掉未使用的 `errors`、`del` 改 `pop`、补海尔两个字段与说明；新增 `strings.json`、`translations/zh-Hans.json`，`en.json` 删废弃 `tv_id`；README 补天气/追问/海尔配置。
   - `manifest.json`：2026.12.5.6 → 2026.12.6.1。
 - 验证：`python -m py_compile` 全部通过；`manifest.json` / `strings.json` / `en.json` / `zh-Hans.json` 解析通过；组件目录 grep `hass.create_task|vars +|del hass.data|aiohttp.ClientSession(` 零命中；桩测通过：`create_matcher`（含正则字符转义）、`get_calendar_datetime`（duration / datetime / 空输入）、`semantic` 的 `update / find_entity_multiple / find_area / findAll_entity`。
