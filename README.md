@@ -17,6 +17,7 @@ HACS 添加自定义仓库 `https://github.com/shaonianzhentan/conversation`，�
 | 广播 | 通用媒体播放器（播放广播） |
 | 小爱音箱 | 小米米家小爱音箱 |
 | 小度音箱 | 小度音箱 |
+| 海尔机器人 userId / deviceId | 兜底机器人凭据，留空使用内置默认值 |
 
 ## 支持指令
 
@@ -28,6 +29,11 @@ HACS 添加自定义仓库 `https://github.com/shaonianzhentan/conversation`，�
 - 灯光调成 `颜色`
 - 触发 `自动化/按钮/脚本`
 - 激活 `场景名`
+- 追问：`再亮一点` / `再暗一点` / `关掉它`
+
+### 天气
+
+- 直接说天气实体的名称（如 `家里的天气`），播报当前天气与明后两天预报（走 `weather.get_forecasts` 服务）
 
 ### 媒体播放器
 

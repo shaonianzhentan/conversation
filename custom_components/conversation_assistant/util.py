@@ -1,7 +1,9 @@
 """Util for Conversation."""
 import re
+from functools import lru_cache
 
 
+@lru_cache(maxsize=512)
 def create_matcher(utterance):
     """Create a regex that matches the utterance."""
     # Split utterance into parts that are type: NORMAL, GROUP or OPTIONAL
@@ -17,18 +19,19 @@ def create_matcher(utterance):
         group_match = group_matcher.match(part)
         optional_match = optional_matcher.match(part)
 
-        # Normal part
+        # Normal part（转义，避免用户脚本别名里的正则符号被当成语法）
         if group_match is None and optional_match is None:
-            pattern.append(part)
+            pattern.append(re.escape(part))
             continue
 
         # Group part
         if group_match is not None:
-            pattern.append(rf"(?P<{group_match.groups()[0]}>[\w ]+?)\s*")
+            pattern.append(rf"(?P<{group_match.groups()[0]}>[\w·.\- ]+?)\s*")
 
         # Optional part
         elif optional_match is not None:
-            pattern.append(rf"(?:{optional_match.groups()[0]} *)?")
+            pattern.append(rf"(?:{re.escape(optional_match.groups()[0])} *)?")
+            pattern.append(r"\s*")
 
     pattern.append("$")
     return re.compile("".join(pattern), re.I)

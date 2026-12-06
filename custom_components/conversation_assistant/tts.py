@@ -1,9 +1,14 @@
-import logging, aiohttp
+import asyncio
+import logging
+from urllib.parse import quote
+
+import aiohttp
+
+from homeassistant.components import tts
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.components import tts
-from urllib.parse import quote
 
 _LOGGER = logging.getLogger(__name__)
 ATTR_SPEAKER = 'speaker'
@@ -15,13 +20,14 @@ async def async_setup_entry(
 ) -> None:
     async_add_entities(
         [
-            ConversationTtsEntity(config_entry),
+            ConversationTtsEntity(hass, config_entry),
         ]
     )
 
 class ConversationTtsEntity(tts.TextToSpeechEntity):
 
-    def __init__(self, config_entry):
+    def __init__(self, hass: HomeAssistant, config_entry: ConfigEntry):
+        self.hass = hass
         self._attr_name = '语音助手TTS'
         self._attr_unique_id = f"{config_entry.entry_id}-tts"
 
@@ -45,15 +51,27 @@ class ConversationTtsEntity(tts.TextToSpeechEntity):
 
     @callback
     def async_get_supported_voices(self, language: str) -> list[str] | None:
-        return [ 
+        return [
             tts.Voice(voice_id='默认', name='默认')
         ]
 
     async def async_get_tts_audio(self, message, language, options):
+        if not message:
+            return None
         url = f'https://dict.youdao.com/dictvoice?audio={quote(message)}&le=zh'
         _LOGGER.debug(url)
-        buffer = []
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as response:
+        try:
+            session = async_get_clientsession(self.hass)
+            async with session.get(
+                url, timeout=aiohttp.ClientTimeout(total=10)
+            ) as response:
+                if response.status != 200:
+                    _LOGGER.warning('有道 TTS 返回状态码 %s', response.status)
+                    return None
                 buffer = await response.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.warning('有道 TTS 请求失败: %s', err)
+            return None
+        if not buffer:
+            return None
         return 'mp3', buffer

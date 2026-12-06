@@ -1,9 +1,11 @@
+import inspect
 import logging
 import re
-from homeassistant.helpers import template, intent
-from .semantic import Semantic
+
+from homeassistant.helpers import intent, template
+
 from .haier import async_haier_robot
-from .manifest import manifest
+from .semantic import Semantic
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -126,14 +128,74 @@ LIGHT_COLORS = {
     '黄色': 'yellow',
 }
 
+# 颜色词按长度倒序，避免「深蓝色」被「蓝色」抢先命中
+LIGHT_COLOR_PATTERN = '|'.join(
+    sorted(LIGHT_COLORS.keys(), key=len, reverse=True))
+
+# 回复时把英文 domain 换成中文说法，避免念出「打开 light 客厅灯」
+DOMAIN_NAMES = {
+    'light': '灯',
+    'switch': '开关',
+    'cover': '窗帘',
+    'lock': '门锁',
+    'fan': '风扇',
+    'climate': '空调',
+    'media_player': '播放器',
+    'vacuum': '扫地机',
+    'scene': '场景',
+    'script': '脚本',
+    'automation': '自动化',
+    'input_button': '按钮',
+    'button': '按钮',
+    'input_boolean': '开关',
+    'humidifier': '加湿器',
+    'water_heater': '热水器',
+    'camera': '摄像头',
+    'alarm_control_panel': '警报',
+    'weather': '天气',
+    'calendar': '日历',
+    'sensor': '传感器',
+    'binary_sensor': '传感器',
+}
+
+# 语音播报长度上限，超出时在标点处截断
+MAX_SPEECH_LENGTH = 160
+# 天气预报最多念几天
+MAX_FORECAST_DAYS = 2
+
+FOLLOW_UP_LIGHT_UP = ('再亮一点', '亮一点', '再亮一些', '亮一些')
+FOLLOW_UP_LIGHT_DOWN = ('再暗一点', '暗一点', '再暗一些', '暗一些')
+FOLLOW_UP_OFF = ('关掉', '关掉它', '关了吧', '关闭', '关一下')
+
+
+def domain_name(domain):
+    ''' 域名的中文说法 '''
+    return DOMAIN_NAMES.get(domain, domain)
+
+
 class ConversationAssistant():
 
     def __init__(self, hass, entry):
 
         self.id = entry.entry_id
-
+        self.entry = entry
         self.hass = hass
         self.semantic = Semantic(hass)
+        self._last_entities = []
+
+    # 记录本轮实际控制的实体，用于「再亮一点」「关掉它」这类追问
+    def remember_entities(self, entities=None):
+        items = []
+        for entity in (entities if entities is not None else self.semantic.entities):
+            entity_id = entity.get('entity_id') or entity.get('id')
+            if entity_id is None:
+                continue
+            items.append({
+                'id': entity_id,
+                'name': entity.get('entity_name') or entity.get('name') or entity_id,
+                'domain': entity.get('domain') or entity_id.split('.')[0],
+            })
+        self._last_entities = items
 
     # Voice service processing
     async def async_process(self, text):
@@ -145,12 +207,13 @@ class ConversationAssistant():
                 entities = self.semantic.get_entities_by_domain(result[1])
                 extra_data = {
                     'entities': list(map(lambda state: {
-                        'id': state.entity_id, 
-                        'name': state.attributes.get('friendly_name'), 
+                        'id': state.entity_id,
+                        'name': state.attributes.get('friendly_name'),
                         'state': state.state
                       }, entities))
                 }
-                return self.intent_result(self.template('{% for state in states.' + result[1] + ''' -%}【{{ state.name }} - {{ state.state }}】
+                return self.intent_result(await self.template(
+                    '{% for state in states.' + result[1] + ''' -%}【{{ state.name }} - {{ state.state }}】
 {% endfor %} '''), extra_data)
 
         # 精确匹配
@@ -181,20 +244,22 @@ class ConversationAssistant():
 
                             url = extra_data.get('url')
                             if url is not None:
-                                extra_data['url'] = self.template(
-                                    var_str + url).strip()
+                                extra_data['url'] = (
+                                    await self.template(var_str + url)).strip()
 
                             picurl = extra_data.get('picurl')
                             if picurl is not None:
-                                extra_data['picurl'] = self.template(
-                                    var_str + picurl).strip()
+                                extra_data['picurl'] = (
+                                    await self.template(var_str + picurl)).strip()
 
                     # customze reply
                     reply = result.get('reply')
                     if reply is not None:
-                        return self.intent_result(self.template(var_str + reply).strip(), extra_data)
+                        return self.intent_result(
+                            (await self.template(var_str + reply)).strip(),
+                            extra_data)
                     # default reply
-                    return self.intent_result(f'执行脚本：{entity_id}', extra_data)
+                    return self.intent_result(f'执行脚本：{entity_name or entity_id}', extra_data)
             elif isinstance(result, list):
                 # 匹配到多个实体
                 entities = []
@@ -213,13 +278,21 @@ class ConversationAssistant():
                     if domain == 'weather' and entity_state != 'unavailable':
                         ''' 天气 '''
                         state = self.hass.states.get(entity_id)
+                        if state is None:
+                            continue
                         attributes = state.attributes
-                        unit = attributes.get('temperature_unit')
-                        result_message.append(
-                            f'今天天气{WEATHER_STATE.get(state.state, state.state)}，温度{attributes.get("temperature")} {unit}，湿度{attributes.get("humidity")} %')
-                        forecast = attributes.get('forecast', [])
+                        unit = attributes.get('temperature_unit') or ''
+                        message = (
+                            f'今天天气{WEATHER_STATE.get(state.state, state.state)}，'
+                            f'温度{attributes.get("temperature")} {unit}')
+                        humidity = attributes.get('humidity')
+                        if humidity is not None:
+                            message += f'，湿度{humidity} %'
+                        result_message.append(message)
+
+                        forecast = await self.async_forecast(entity_id, attributes)
                         for index, item in enumerate(forecast):
-                            date = item['datetime']
+                            date = item.get('datetime', '')
                             if index == 0:
                                 date = '明天'
                             elif index == 1:
@@ -227,18 +300,21 @@ class ConversationAssistant():
                             else:
                                 date = date[:10]
 
-                            condition = item['condition']
-                            temperature = item['temperature']
-                            templow = item['templow']
+                            condition = item.get('condition')
+                            temperature = item.get('temperature')
+                            templow = item.get('templow')
                             result_message.append(
                                 f'{date}天气{WEATHER_STATE.get(condition, condition)}，最高温度{temperature} {unit}，最低温度{templow} {unit}')
                     elif ['input_button', 'button'].count(domain) > 0 and entity_name == text:
                         # 完全匹配时点击按钮
                         self.call_service_entity(f'{domain}.press', entity_id)
-                        return self.intent_result(f'点击{entity_name}按钮', {'entities': entities})
+                        return self.intent_result(
+                            f'点击{entity_name}按钮', {'entities': entities})
                     elif domain == 'calendar' and entity_name == text:
                         ''' 日历 '''
                         state = self.hass.states.get(entity_id)
+                        if state is None:
+                            continue
                         attributes = state.attributes
                         message = attributes.get('message')
                         if message is not None:
@@ -253,8 +329,9 @@ class ConversationAssistant():
                             result_message.append('近期没有需要提醒的事件')
                         break
                     else:
+                        unit = item.get('unit') or ''
                         result_message.append(
-                            f'{domain}{entity_name}：{entity_state} {item.get("unit")}')
+                            f'{entity_name}：{entity_state} {unit}'.strip())
 
                 return self.intent_result('\r\n'.join(result_message), {'entities': entities})
 
@@ -266,37 +343,31 @@ class ConversationAssistant():
                 'entities': self.semantic.extra_entities
             }
 
-            # trigger match
-            result = await self.trigger_match(text)
-            if result is not None:
-                return self.intent_result(result, extra_data)
-
-            # activate match
-            result = await self.activate_match(text)
-            if result is not None:
-                return self.intent_result(result, extra_data)
-
-            # light
-            result = await self.light_match(text)
-            if result is not None:
-                return self.intent_result(result, extra_data)
-
-            # media_player
-            result = await self.media_player_match(text)
-            if result is not None:
-                return self.intent_result(result, extra_data)
-
-            # climate
-            result = await self.climate_match(text)
-            if result is not None:
-                return self.intent_result(result, extra_data)
+            # trigger / activate / light / media_player / climate
+            for matcher in (
+                self.trigger_match,
+                self.activate_match,
+                self.light_match,
+                self.media_player_match,
+                self.climate_match,
+            ):
+                result = await matcher(text)
+                if result is not None:
+                    self.remember_entities()
+                    return self.intent_result(result, extra_data)
 
         # 设备开关操作匹配
         result = await self.turn_match(text)
         if result is not None:
+            self.remember_entities(result.get('entities'))
             return self.intent_result(result.get('message'), {
                 'entities': result.get('entities')
             })
+
+        # 追问：「再亮一点」「关掉它」
+        result = await self.follow_up_match(text)
+        if result is not None:
+            return self.intent_result(result)
 
         # 微信位置匹配
         result = await self.wechat_match(text)
@@ -306,6 +377,26 @@ class ConversationAssistant():
         # Call chat robot
         message = await self.chat_robot(text)
         return self.intent_result(message)
+
+    async def async_forecast(self, entity_id, attributes):
+        ''' 获取天气预报：优先走 weather.get_forecasts 服务 '''
+        forecast = []
+        if self.hass.services.has_service('weather', 'get_forecasts'):
+            try:
+                response = await self.hass.services.async_call(
+                    'weather',
+                    'get_forecasts',
+                    {'entity_id': entity_id, 'type': 'daily'},
+                    blocking=True,
+                    return_response=True,
+                )
+                forecast = (response or {}).get(entity_id, {}).get('forecast', [])
+            except Exception as err:  # noqa: BLE001 - 单个实体失败不影响其余回复
+                _LOGGER.debug('读取天气预报失败 %s: %s', entity_id, err)
+        if not forecast:
+            # 兼容仍然暴露 forecast 属性的旧实体
+            forecast = attributes.get('forecast', []) or []
+        return list(forecast)[:MAX_FORECAST_DAYS]
 
     async def activate_match(self, text):
         entities = self.semantic.entities
@@ -317,7 +408,7 @@ class ConversationAssistant():
                     entity_name = entity['entity_name']
                     self.call_service_entity(
                         'scene.turn_on', entity['entity_id'])
-                    result.append(f'{domain}{entity_name}')
+                    result.append(f'{domain_name(domain)}{entity_name}')
             if len(result) > 0:
                 return f"正在激活{'、'.join(result)}"
 
@@ -343,7 +434,7 @@ class ConversationAssistant():
                         entity_name = entity['entity_name']
                         self.call_service_entity(
                             f'{domain}.{service}', entity_id)
-                        result.append(f'{domain}{entity_name}')
+                        result.append(f'{domain_name(domain)}{entity_name}')
             if len(result) > 0:
                 return f"正在触发{'、'.join(result)}"
 
@@ -374,17 +465,16 @@ class ConversationAssistant():
                                           'entity_id': entity_id, 'brightness_pct': brightness})
                         result.append(f'{entity_name}的亮度正在设为{brightness}%')
                     else:
-                        color_obj = LIGHT_COLORS
-                        # 颜色
-                        compileX = re.compile('|'.join(color_obj.keys()))
+                        # 颜色（最长颜色词优先）
+                        compileX = re.compile(LIGHT_COLOR_PATTERN)
                         findX = compileX.findall(text)
                         if len(findX) > 0:
                             name = findX[0]
-                            color_name = color_obj[name]
+                            color_name = LIGHT_COLORS[name]
                             self.call_service('light.turn_on', {
                                               'entity_id': entity_id, 'color_name': color_name})
                             result.append(
-                                f'{entity_name}的颜色调整为{color_name}{name}')
+                                f'{entity_name}的颜色调整为{name}')
 
             if len(result) > 0:
                 return '、'.join(result)
@@ -409,26 +499,16 @@ class ConversationAssistant():
                             self.call_service_entity(
                                 'media_player.media_next_track', entity_id)
                         return f'{entity_name}{findX[0]}一首'
-                    # play or pause
-                    if '播放' in text:
-                        self.call_service_entity(
-                            'media_player.media_play', entity_id)
-                        return f'{entity_name}播放'
-                    if '暂停' in text:
-                        self.call_service_entity(
-                            'media_player.media_pause', entity_id)
-                        return f'{entity_name}暂停'
 
-                    patterns = [r'声音小点', r'小点声音', r'小一点声音', r'声音小一点', r'音量减少', r'减少音量', r'音量调低', r'调低音量']
-                    regex = '|'.join(patterns)
-                    if re.search(regex, text):
+                    # 音量类指令先判断，避免「播放音乐声音大点」被「播放」提前 return
+                    patterns = [r'声音小点', r'小点声音', r'小一点声音', r'声音小一点', r'音量减少', r'减少音量', r'音量调低', r'调低音量', r'声音小一点', r'小点声']
+                    if re.search('|'.join(patterns), text):
                         self.call_service_entity(
                             'media_player.volume_down', entity_id)
                         return f'{entity_name}音量减少'
 
-                    patterns = [r'声音大点', r'大点声音', r'大一点声音', r'声音大一点', r'音量增加', r'增加音量', r'音量调高', r'调高音量']
-                    regex = '|'.join(patterns)
-                    if re.search(regex, text):
+                    patterns = [r'声音大点', r'大点声音', r'大一点声音', r'声音大一点', r'音量增加', r'增加音量', r'音量调高', r'调高音量', r'声音大一点', r'大点声']
+                    if re.search('|'.join(patterns), text):
                         self.call_service_entity(
                             'media_player.volume_up', entity_id)
                         return f'{entity_name}音量增加'
@@ -447,6 +527,17 @@ class ConversationAssistant():
                             })
                             result.append(
                                 f'{entity_name}音量正在调整为{volume_level}%')
+                            continue
+
+                    # play or pause
+                    if '播放' in text:
+                        self.call_service_entity(
+                            'media_player.media_play', entity_id)
+                        return f'{entity_name}播放'
+                    if '暂停' in text:
+                        self.call_service_entity(
+                            'media_player.media_pause', entity_id)
+                        return f'{entity_name}暂停'
             if len(result) > 0:
                 return '、'.join(result)
 
@@ -531,6 +622,8 @@ class ConversationAssistant():
                 turnOff_text = matchTurnOff[2]
 
         extra_entities = []
+        seen_on = set()
+        seen_off = set()
         # single device
         turnOn_entities = await self.semantic.find_entity_multiple(turnOn_text)
         if len(turnOn_entities) > 0:
@@ -539,6 +632,9 @@ class ConversationAssistant():
                 entity_id = entity.get('id')
                 entity_name = entity.get('name')
                 entity_state = entity.get('state')
+                if entity_id in seen_on:
+                    continue
+                seen_on.add(entity_id)
                 extra_entities.append({
                     'id': entity_id,
                     'name': entity_name,
@@ -551,7 +647,7 @@ class ConversationAssistant():
                     service = 'unlock'
                 if self.hass.services.has_service(domain, service):
                     self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'打开{domain}{entity_name}')
+                    result.append(f'打开{domain_name(domain)}{entity_name}')
 
         turnOff_entities = await self.semantic.find_entity_multiple(turnOff_text)
         if len(turnOff_entities) > 0:
@@ -560,6 +656,9 @@ class ConversationAssistant():
                 entity_id = entity.get('id')
                 entity_name = entity.get('name')
                 entity_state = entity.get('state')
+                if entity_id in seen_off:
+                    continue
+                seen_off.add(entity_id)
                 extra_entities.append({
                     'id': entity_id,
                     'name': entity_name,
@@ -572,7 +671,7 @@ class ConversationAssistant():
                     service = 'lock'
                 if self.hass.services.has_service(domain, service):
                     self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'关闭{domain}{entity_name}')
+                    result.append(f'关闭{domain_name(domain)}{entity_name}')
 
         # in area
         area = await self.semantic.find_area(turnOn_text)
@@ -583,6 +682,9 @@ class ConversationAssistant():
                 entity_id = entity.get('id')
                 entity_name = entity.get('name')
                 entity_state = entity.get('state')
+                if entity_id in seen_on:
+                    continue
+                seen_on.add(entity_id)
                 extra_entities.append({
                     'id': entity_id,
                     'name': entity_name,
@@ -595,7 +697,7 @@ class ConversationAssistant():
                     service = 'unlock'
                 if self.hass.services.has_service(domain, service):
                     self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'打开{domain}{entity_name}')
+                    result.append(f'打开{domain_name(domain)}{entity_name}')
 
         area = await self.semantic.find_area(turnOff_text)
         if area is not None:
@@ -605,6 +707,9 @@ class ConversationAssistant():
                 entity_id = entity.get('id')
                 entity_name = entity.get('name')
                 entity_state = entity.get('state')
+                if entity_id in seen_off:
+                    continue
+                seen_off.add(entity_id)
                 extra_entities.append({
                     'id': entity_id,
                     'name': entity_name,
@@ -617,13 +722,58 @@ class ConversationAssistant():
                     service = 'lock'
                 if self.hass.services.has_service(domain, service):
                     self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'关闭{domain}{entity_name}')
+                    result.append(f'关闭{domain_name(domain)}{entity_name}')
 
         if len(result) > 0:
             return {
                 'message': '、'.join(result),
                 'entities': extra_entities
             }
+
+    async def follow_up_match(self, text):
+        ''' 「再亮一点」「关掉它」这类省略设备的追问 '''
+        if not self._last_entities:
+            return None
+
+        if text in FOLLOW_UP_LIGHT_UP or text in FOLLOW_UP_LIGHT_DOWN:
+            step = 10 if text in FOLLOW_UP_LIGHT_UP else -10
+            result = []
+            for item in self._last_entities:
+                if item['domain'] != 'light':
+                    continue
+                state = self.hass.states.get(item['id'])
+                if state is None:
+                    continue
+                brightness = state.attributes.get('brightness')
+                current = 100 if brightness is None else round(brightness * 100 / 255)
+                value = max(1, min(100, current + step))
+                self.call_service('light.turn_on', {
+                    'entity_id': item['id'],
+                    'brightness_pct': value,
+                })
+                result.append(f'{item["name"]}亮度调整为{value}%')
+            if result:
+                return '、'.join(result)
+
+        if text in FOLLOW_UP_OFF:
+            result = []
+            for item in self._last_entities:
+                domain = item['domain']
+                if domain in ('scene', 'script', 'automation'):
+                    continue
+                service = 'turn_off'
+                if domain == 'cover':
+                    service = 'close_cover'
+                elif domain == 'lock':
+                    service = 'lock'
+                elif domain == 'media_player':
+                    service = 'media_stop'
+                if not self.hass.services.has_service(domain, service):
+                    continue
+                self.call_service_entity(f'{domain}.{service}', item['id'])
+                result.append(f'关闭{item["name"]}')
+            if result:
+                return '、'.join(result)
 
     async def wechat_match(self, text):
         compileX = re.compile(r"微信定位(\d+\.\d+),(\d+\.\d+)")
@@ -634,7 +784,7 @@ class ConversationAssistant():
             longitude = location[1]
             var_str = '{% set location = { "latitude": ' + \
                 latitude + ', "longitude": ' + longitude + ' } %}'
-            return self.template(vars + '''{% set state = closest(location.latitude,location.longitude, states) %}
+            return await self.template(var_str + '''{% set state = closest(location.latitude,location.longitude, states) %}
 距离最近的实体【{{ state.name }}】
 距离【{{ state.name }}】{{ distance(location.latitude,location.longitude, state) | round(2) }}公里
 距离【{{states.zone.home.name}}】{{ distance(location.latitude,location.longitude) | round(2) }}公里
@@ -650,33 +800,61 @@ class ConversationAssistant():
         try:
             # 海尔机器人
             result = await self.haier_robot(text)
-            if result is not None:
+            if result is not None and result.get('response'):
                 message = result['response']
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 兜底机器人失败不应影响整轮对话
             _LOGGER.exception("chat_robot error: %s", e)
         return message
 
     async def haier_robot(self, text):
         ''' 海尔机器人 '''
-        return await async_haier_robot(text)
+        options = self.entry.options or {}
+        return await async_haier_robot(
+            self.hass,
+            text,
+            options.get('haier_user_id'),
+            options.get('haier_device_id'),
+        )
 
     # Parsing template
-    def template(self, message):
+    async def template(self, message):
         tpl = template.Template(message, self.hass)
-        return tpl.async_render(None)
+        result = tpl.async_render(None)
+        # 新版 HA 的 async_render 是协程，旧版是同步函数
+        if inspect.isawaitable(result):
+            result = await result
+        return result
 
     # 返回意图结果
     def intent_result(self, message, extra_data=None):
+        message = '' if message is None else str(message)
+        message = self.trim_speech(message)
         intent_result = intent.IntentResponse(self.hass.config.language)
-        intent_result.async_set_speech(message, 'plain', extra_data)
+        speech_type = getattr(intent, 'IntentResponseSpeech', None)
+        if speech_type is not None:
+            intent_result.async_set_speech(message, speech_type.PLAIN, extra_data)
+        else:
+            intent_result.async_set_speech(message, 'plain', extra_data)
         return intent_result
+
+    def trim_speech(self, message):
+        ''' 语音播报不宜过长，超长时在标点处截断 '''
+        if len(message) <= MAX_SPEECH_LENGTH:
+            return message
+        cut = message[:MAX_SPEECH_LENGTH]
+        for sep in ('。', '；', '\n', '、', '，'):
+            index = cut.rfind(sep)
+            if index > MAX_SPEECH_LENGTH * 0.6:
+                return cut[:index + 1]
+        return cut.rstrip() + '…'
 
     # 异步调用服务
     def call_service(self, service, data=None):
         if data is None:
             data = {}
         arr = service.split('.')
-        self.hass.create_task(self.hass.services.async_call(arr[0], arr[1], data))
+        self.hass.async_create_task(
+            self.hass.services.async_call(arr[0], arr[1], data, blocking=True))
 
     def call_service_entity(self, service, entity_id):
         self.call_service(service, {'entity_id': entity_id})

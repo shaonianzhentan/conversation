@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, OptionsFlow, ConfigEntry
@@ -9,6 +10,9 @@ from homeassistant.core import callback
 
 from .manifest import manifest
 
+STOP_CONTROL = '停止控制'
+
+
 class SimpleConfigFlow(ConfigFlow, domain=manifest.domain):
 
     VERSION = 1
@@ -16,21 +20,22 @@ class SimpleConfigFlow(ConfigFlow, domain=manifest.domain):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        
-        DATA_SCHEMA = vol.Schema({})
+
+        data_schema = vol.Schema({})
 
         if self._async_current_entries():
             return self.async_abort(reason="single_instance_allowed")
 
         if user_input is None:
-            return self.async_show_form(step_id="user", data_schema=DATA_SCHEMA)
+            return self.async_show_form(step_id="user", data_schema=data_schema)
 
         return self.async_create_entry(title=manifest.name, data=user_input)
-    
+
     @staticmethod
     @callback
     def async_get_options_flow(entry: ConfigEntry):
         return OptionsFlowHandler()
+
 
 class OptionsFlowHandler(OptionsFlow):
 
@@ -38,39 +43,28 @@ class OptionsFlowHandler(OptionsFlow):
         return await self.async_step_user(user_input)
 
     async def async_step_user(self, user_input=None):
-        default_name = '停止控制'
         options = self.config_entry.options
-        errors = {}
         if user_input is not None:
-            if user_input.get('calendar_id') == default_name:
-                del user_input['calendar_id']
-            if user_input.get('music_id') == default_name:
-                del user_input['music_id']
-            if user_input.get('fm_id') == default_name:
-                del user_input['fm_id']
-            if user_input.get('xiaoai_id') == default_name:
-                del user_input['xiaoai_id']
-            if user_input.get('xiaodu_id') == default_name:
-                del user_input['xiaodu_id']
+            # 「停止控制」表示不指定该实体，直接移除对应选项
+            for key in ('calendar_id', 'music_id', 'fm_id', 'xiaoai_id', 'xiaodu_id'):
+                if user_input.get(key) == STOP_CONTROL:
+                    user_input.pop(key, None)
             return self.async_create_entry(title='', data=user_input)
 
         # 日历
-        calendar_states = self.hass.states.async_all('calendar')
-        calendar_entities = { default_name: default_name }
-        for state in calendar_states:
+        calendar_entities = {STOP_CONTROL: STOP_CONTROL}
+        for state in self.hass.states.async_all('calendar'):
             entity_id = state.entity_id
             friendly_name = state.attributes.get('friendly_name')
             if friendly_name is not None:
                 calendar_entities[entity_id] = f'{friendly_name}（{entity_id}）'
 
-        media_states = self.hass.states.async_all('media_player')
+        media_entities = {STOP_CONTROL: STOP_CONTROL}
+        music_media_entities = {STOP_CONTROL: STOP_CONTROL}
+        xiaoai_media_entities = {STOP_CONTROL: STOP_CONTROL}
+        xiaodu_media_entities = {STOP_CONTROL: STOP_CONTROL}
 
-        media_entities = { default_name: default_name }
-        music_media_entities = { default_name: default_name }
-        xiaoai_media_entities = { default_name: default_name }
-        xiaodu_media_entities = { default_name: default_name }
-
-        for state in media_states:
+        for state in self.hass.states.async_all('media_player'):
             friendly_name = state.attributes.get('friendly_name')
             platform = state.attributes.get('platform')
             entity_id = state.entity_id
@@ -87,11 +81,19 @@ class OptionsFlowHandler(OptionsFlow):
                 continue
             media_entities[entity_id] = value
 
-        DATA_SCHEMA = vol.Schema({
-            vol.Optional("calendar_id", default=options.get('calendar_id', default_name)): vol.In(calendar_entities),
-            vol.Optional("music_id", default=options.get('music_id', default_name)): vol.In(music_media_entities),
-            vol.Optional("fm_id", default=options.get('fm_id', default_name)): vol.In(media_entities),
-            vol.Optional("xiaoai_id", default=options.get('xiaoai_id', default_name)): vol.In(xiaoai_media_entities),
-            vol.Optional("xiaodu_id", default=options.get('xiaodu_id', default_name)): vol.In(xiaodu_media_entities)
+        data_schema = vol.Schema({
+            vol.Optional("calendar_id", default=self._selected(options, calendar_entities, 'calendar_id')): vol.In(calendar_entities),
+            vol.Optional("music_id", default=self._selected(options, music_media_entities, 'music_id')): vol.In(music_media_entities),
+            vol.Optional("fm_id", default=self._selected(options, media_entities, 'fm_id')): vol.In(media_entities),
+            vol.Optional("xiaoai_id", default=self._selected(options, xiaoai_media_entities, 'xiaoai_id')): vol.In(xiaoai_media_entities),
+            vol.Optional("xiaodu_id", default=self._selected(options, xiaodu_media_entities, 'xiaodu_id')): vol.In(xiaodu_media_entities),
+            # 海尔兜底机器人凭据，留空使用内置默认值
+            vol.Optional("haier_user_id", default=options.get('haier_user_id', '')): str,
+            vol.Optional("haier_device_id", default=options.get('haier_device_id', '')): str,
         })
-        return self.async_show_form(step_id="user", data_schema=DATA_SCHEMA, errors=errors)
+        return self.async_show_form(step_id="user", data_schema=data_schema)
+
+    def _selected(self, options, entities, key):
+        ''' 已选实体已不存在时回退到「停止控制」，避免表单直接校验失败 '''
+        value = options.get(key, STOP_CONTROL)
+        return value if value in entities else STOP_CONTROL

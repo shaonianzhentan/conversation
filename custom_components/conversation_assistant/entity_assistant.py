@@ -1,10 +1,14 @@
-from .manifest import manifest
-from .util_recognizer import get_calendar_datetime, get_number_value
-from .haier import async_haier_robot
 import logging
-import datetime
 import re
+
+from .haier import async_haier_robot
+from .util_recognizer import get_calendar_datetime
+
 _LOGGER = logging.getLogger(__name__)
+
+# 网易云音乐集成使用的私有协议前缀
+MUSIC_PROTOCOL = 'cloudmusic'
+
 
 class EntityAssistant:
 
@@ -15,6 +19,8 @@ class EntityAssistant:
         self.fm_id = config.get('fm_id')
         self.xiaoai_id = config.get('xiaoai_id')
         self.xiaodu_id = config.get('xiaodu_id')
+        self.haier_user_id = config.get('haier_user_id')
+        self.haier_device_id = config.get('haier_device_id')
 
     async def async_process(self, text):
         result = await self.async_calendar(text)
@@ -37,19 +43,28 @@ class EntityAssistant:
         if result is not None:
             return result, self.xiaodu_id
 
+    async def async_haier(self, text):
+        return await async_haier_robot(
+            self.hass, text, self.haier_user_id, self.haier_device_id)
+
+    def media_id(self, kind, kv):
+        ''' 拼网易云私有协议 media_content_id '''
+        return f'{MUSIC_PROTOCOL}://play/{kind}?kv={kv}'
+
     async def async_fm(self, text):
         ''' 广播 '''
         entity_id = self.fm_id or self.music_id
         if '播放' in text and '广播' in text and entity_id:
-            result = await async_haier_robot(text)
+            result = await self.async_haier(text)
             if result is not None:
-                if result.get('respType') == 'media':
+                resource_url = result.get('resourceUrl')
+                if result.get('respType') == 'media' and resource_url:
                     await self.hass.services.async_call('media_player', 'play_media', {
                         'entity_id': entity_id,
                         'media_content_type': 'music',
-                        'media_content_id': result.get('resourceUrl')
+                        'media_content_id': resource_url
                     })
-                    return result['response']
+                    return result.get('response') or '正在播放广播'
 
     async def async_music(self, text):
         ''' 音乐 '''
@@ -93,16 +108,16 @@ class EntityAssistant:
                 service_name = 'play_media'
                 service_data.update({
                     'media_content_type': 'music',
-                    'media_content_id': 'cloudmusic://163/my/daily'
+                    'media_content_id': f'{MUSIC_PROTOCOL}://163/my/daily'
                 })
-                text = f'正在播放每日推荐音乐'
+                text = '正在播放每日推荐音乐'
             elif text.startswith('播放我喜欢的音乐'):
                 service_name = 'play_media'
                 service_data.update({
                     'media_content_type': 'music',
-                    'media_content_id': 'cloudmusic://163/my/ilike'
+                    'media_content_id': f'{MUSIC_PROTOCOL}://163/my/ilike'
                 })
-                text = f'正在播放我喜欢的音乐'
+                text = '正在播放我喜欢的音乐'
             elif text.startswith('我想听') and text.endswith('的歌'):
                 matchObj = re.match(r'我想听(.+)的歌', text)
                 if matchObj is not None:
@@ -110,7 +125,7 @@ class EntityAssistant:
                     service_name = 'play_media'
                     service_data.update({
                         'media_content_type': 'music',
-                        'media_content_id': 'cloudmusic://play/singer?kv=' + singer
+                        'media_content_id': self.media_id('singer', singer)
                     })
                     text = f'正在播放{singer}的歌'
 
@@ -118,17 +133,16 @@ class EntityAssistant:
                 arr = text.split('我想听')
                 if len(arr) == 2 and arr[1] != '':
                     kv = arr[1]
-                    media_id = f'cloudmusic://play/song?kv={kv}'
-
+                    kind = 'song'
                     if kv.endswith('歌单'):
-                        media_id = f'cloudmusic://play/list?kv={kv}'
+                        kind = 'list'
 
                     text = f'正在搜索播放{kv}'
 
                     service_name = 'play_media'
                     service_data.update({
                         'media_content_type': 'music',
-                        'media_content_id': media_id
+                        'media_content_id': self.media_id(kind, kv)
                     })
 
             elif text.startswith('播放电台'):
@@ -138,7 +152,7 @@ class EntityAssistant:
                     service_name = 'play_media'
                     service_data.update({
                         'media_content_type': 'music',
-                        'media_content_id': f'cloudmusic://play/radio?kv={kv}'
+                        'media_content_id': self.media_id('radio', kv)
                     })
                     text = f'正在播放电台{kv}'
 
@@ -149,7 +163,7 @@ class EntityAssistant:
                     service_name = 'play_media'
                     service_data.update({
                         'media_content_type': 'music',
-                        'media_content_id': f'cloudmusic://play/list?kv={kv}'
+                        'media_content_id': self.media_id('list', kv)
                     })
                     text = f'正在播放歌单{kv}'
 
@@ -160,7 +174,7 @@ class EntityAssistant:
                     service_name = 'play_media'
                     service_data.update({
                         'media_content_type': 'music',
-                        'media_content_id': f'cloudmusic://play/xmly?kv={kv}'
+                        'media_content_id': self.media_id('xmly', kv)
                     })
                     text = f'正在播放喜马拉雅专辑{kv}'
 
@@ -170,10 +184,12 @@ class EntityAssistant:
                 # 返回音量信息
                 if ['volume_up', 'volume_down'].count(service_name) == 1:
                     state = self.hass.states.get(self.music_id)
-                    friendly_name = state.attributes.get('friendly_name')
+                    if state is None:
+                        return '音量已调整'
+                    friendly_name = state.attributes.get('friendly_name') or self.music_id
                     volume_level = state.attributes.get(
                         "volume_level", 0) * 100
-                    return f'{friendly_name}的音量是{volume_level}%'
+                    return f'{friendly_name}的音量是{round(volume_level)}%'
 
                 return f'音乐{text}'
 
@@ -218,6 +234,8 @@ class EntityAssistant:
     async def async_calendar(self, text):
         if self.calendar_id is not None and '提醒我' in text:
             arr = text.split('提醒我')
+            if len(arr) != 2:
+                return None
             time_text = arr[0]
             description = arr[1]
             if time_text == '' or description == '':
