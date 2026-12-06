@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections import OrderedDict
 from urllib.parse import quote
 
 import aiohttp
@@ -12,6 +13,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 _LOGGER = logging.getLogger(__name__)
 ATTR_SPEAKER = 'speaker'
+# 相同文本重复播报很常见，缓存最近若干条音频
+CACHE_MAX_SIZE = 64
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -30,6 +33,7 @@ class ConversationTtsEntity(tts.TextToSpeechEntity):
         self.hass = hass
         self._attr_name = '语音助手TTS'
         self._attr_unique_id = f"{config_entry.entry_id}-tts"
+        self._cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
 
     @property
     def default_language(self):
@@ -58,6 +62,12 @@ class ConversationTtsEntity(tts.TextToSpeechEntity):
     async def async_get_tts_audio(self, message, language, options):
         if not message:
             return None
+        key = (message, language)
+        cached = self._cache.get(key)
+        if cached is not None:
+            # 命中时移到末尾，保持 LRU 顺序
+            self._cache.move_to_end(key)
+            return 'mp3', cached
         url = f'https://dict.youdao.com/dictvoice?audio={quote(message)}&le=zh'
         _LOGGER.debug(url)
         try:
@@ -74,4 +84,8 @@ class ConversationTtsEntity(tts.TextToSpeechEntity):
             return None
         if not buffer:
             return None
+        self._cache[key] = buffer
+        self._cache.move_to_end(key)
+        while len(self._cache) > CACHE_MAX_SIZE:
+            self._cache.popitem(last=False)
         return 'mp3', buffer

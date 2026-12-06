@@ -68,6 +68,19 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
             'reply': self._last_reply,
         }
 
+    def _add_chat_log(self, chat_log, user_input, reply):
+        """把回复写入聊天记录，供前端与自动化查看（失败不影响回复）"""
+        if not reply:
+            return
+        content = getattr(conversation, 'AssistantContent', None)
+        add = getattr(chat_log, 'async_add_assistant_content_without_tools', None)
+        if content is None or add is None:
+            return
+        try:
+            add(content(agent_id=user_input.agent_id, content=reply))
+        except Exception:  # noqa: BLE001 - 记录失败不应影响语音回复
+            _LOGGER.debug('写入聊天记录失败', exc_info=True)
+
     async def _async_handle_message(
         self,
         user_input: conversation.ConversationInput,
@@ -114,6 +127,7 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
             self._last_reply = reply
             self._last_text = text
             self.async_write_ha_state()
+            self._add_chat_log(chat_log, user_input, reply)
 
         return conversation.ConversationResult(
             response=intent_response,

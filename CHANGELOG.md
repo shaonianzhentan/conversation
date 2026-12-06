@@ -1,5 +1,17 @@
 # 变更记录
 
+## 2026-12-06 23:12 2026.12.6.3：继续优化（批量指令 / 多区域 / 语义索引 / 取数精度 / TTS 缓存）
+- 原因：上一轮审查列出的第二批可优化点，按「先体验、后性能」的顺序落地：批量控制、多区域、数值解析歧义、每句全量遍历实体、TTS 重复请求、聊天记录缺失。
+- 改动：
+  - `semantic.py`：新增名称/别名倒排索引 `_name_index()` + `lookup()`（5 秒缓存），`update()` 改为索引命中，别名命中也能保留实体；新增 `_domains` 集合做域名精确查询；新增 `find_areas(text)` 按「和/、/还有/以及/跟/，」拆多区域；`findAll_entity(area, word=None)` 支持外部传入设备词（多区域共用同一个「灯」）；`in_aliases` 改 `any()`；`update()` 名称长优先、匹配后从命令中剔除。
+  - `conversation_assistant.py`：新增 `batch_match()`——「打开所有灯」「关闭客厅全部开关」「打开全屋窗帘」，按名词取域（灯/照明/开关/插座/窗帘/风扇/空调），带区域时用区域实体限定，`cover`/`lock`/`media_player` 自动换服务；`turn_match()` 改 `find_areas()` 支持「打开客厅和卧室的灯」，共用区域设备词；`light_match()` 亮度与颜色合并成一次 `light.turn_on`，支持「调到20%」写法，数值 `1..100` 钳制；`media_player_match()`/`climate_match()` 数值改为取关键词后的数字（「2号电视音量调到30」不再取到 2），音量 `0..100`、湿度 `0..100`；正则全部提到模块常量（`TRACK_RE`/`LIGHT_COLOR_RE`/`VOLUME_UP_RE`/`VOLUME_DOWN_RE`/`WECHAT_RE`/`NUMBER_RE`/`PERCENT_RE`），`(上|下)[一|1]` 修正为 `(上|下)(一|1)`；新增追问「再大声点/再小声点」作用于上一轮播放器；`wechat_match()` 无 `zone.home` 时不再拼家的距离（原来会模板报错）；多实体状态回复上限放宽到 300 字，其余仍 160；批量/开关回复去掉「打开灯客厅灯」的重复域名词。
+  - `conversation.py`：回复写入 `chat_log`（`AssistantContent` + `async_add_assistant_content_without_tools`，缺失或异常时静默跳过），前端能看到历史对话。
+  - `tts.py`：有道 TTS 增加 64 条 LRU 音频缓存，相同播报不再重复请求。
+  - `haier.py`：兜底机器人捕获全部异常（只记 debug），不会因网络/解析异常打断整轮对话；注释明确「内置凭据不对外暴露」。
+  - `manifest.json`：2026.12.6.2 → 2026.12.6.3；README 补批量/多区域/追问音量/百分比写法。
+- 验证：`python -m py_compile` 全文件通过；`sem_test.py` 桩测通过（`update`/`lookup`/`find_entity_multiple`/`find_area`/`find_areas`/`findAll_entity(word)`/域名查询）；`ca_test.py` 桩测通过：打开所有灯（3 灯 3 次调用）、关闭客厅全部灯（1 灯）、亮度 50%、颜色蓝色、调到 20%、音量 30%、声音小点、上一首、空调 26 度、客厅+卧室两灯、追问再亮一点（78%→88%）、追问声音大点（`volume_up`）。
+- 备份：改动前 `5acbb74`（2026.12.6.2）。
+
 ## 2026-12-06 22:40 2026.12.6.2：海尔兜底凭据不再暴露到集成选项
 - 原因：用户明确要求「海尔是内置兜底用的，不要提到集成选项里」，避免把兜底能力变成可配置项。
 - 改动：移除选项页的 `haier_user_id` / `haier_device_id`；`conversation_assistant.py` 与 `entity_assistant.py` 直接调用内置默认凭据；`diagnostics.py` 去掉对应打码逻辑；`translations/en.json`、`translations/zh-Hans.json`、`strings.json` 与 README 同步删除这两项。`haier.py` 保留可选参数和内置默认值（仅内部可调，界面不暴露）。

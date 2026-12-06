@@ -160,17 +160,72 @@ DOMAIN_NAMES = {
 
 # 语音播报长度上限，超出时在标点处截断
 MAX_SPEECH_LENGTH = 160
+# 状态查询类回复可以长一些（多实体列表）
+MAX_SPEECH_STATUS_LENGTH = 300
 # 天气预报最多念几天
 MAX_FORECAST_DAYS = 2
 
 FOLLOW_UP_LIGHT_UP = ('再亮一点', '亮一点', '再亮一些', '亮一些')
 FOLLOW_UP_LIGHT_DOWN = ('再暗一点', '暗一点', '再暗一些', '暗一些')
 FOLLOW_UP_OFF = ('关掉', '关掉它', '关了吧', '关闭', '关一下')
+FOLLOW_UP_VOLUME_UP = ('再大声点', '大声点', '声音大点', '大点声', '再大点声')
+FOLLOW_UP_VOLUME_DOWN = ('再小声点', '小声点', '声音小点', '小点声', '再小点声')
+
+# 批量指令：「打开所有灯」「关闭客厅全部开关」
+BATCH_WORDS = ('所有', '全部', '全都', '全屋')
+BATCH_KEYWORDS = {
+    '灯': 'light',
+    '照明': 'light',
+    '开关': 'switch',
+    '插座': 'switch',
+    '窗帘': 'cover',
+    '风扇': 'fan',
+    '空调': 'climate',
+}
+# 不带具体名词时，默认只批量控制这些可开关的域
+CONTROLLABLE_DOMAINS = (
+    'light', 'switch', 'fan', 'cover', 'climate',
+    'media_player', 'input_boolean', 'humidifier', 'water_heater',
+)
+
+NUMBER_RE = re.compile(r'\d+')
+PERCENT_RE = re.compile(r'(\d+)\s*%')
+TRACK_RE = re.compile(r'(上|下)(一|1)(曲|首|个)')
+WECHAT_RE = re.compile(r'微信定位(\d+\.\d+),(\d+\.\d+)')
+LIGHT_COLOR_RE = re.compile(LIGHT_COLOR_PATTERN)
+VOLUME_DOWN_RE = re.compile('|'.join((
+    r'声音小点', r'小点声音', r'小一点声音', r'声音小一点',
+    r'音量减少', r'减少音量', r'音量调低', r'调低音量', r'小点声',
+)))
+VOLUME_UP_RE = re.compile('|'.join((
+    r'声音大点', r'大点声音', r'大一点声音', r'声音大一点',
+    r'音量增加', r'增加音量', r'音量调高', r'调高音量', r'大点声',
+)))
+
+
+def number_after(text, keywords):
+    ''' 取关键词之后出现的第一个数字 '''
+    for keyword in keywords:
+        index = text.find(keyword)
+        if index >= 0:
+            match = NUMBER_RE.search(text[index + len(keyword):])
+            if match is not None:
+                return int(match.group())
+    return None
 
 
 def domain_name(domain):
     ''' 域名的中文说法 '''
     return DOMAIN_NAMES.get(domain, domain)
+
+
+def common_area_word(areas):
+    ''' 多区域句子里共用的设备词，如「客厅和卧室的灯」里的「灯」 '''
+    for area in areas:
+        words = area.get('area_words')
+        if words and len(words) > 2 and words[2]:
+            return words[2].strip('的 ')
+    return None
 
 
 class ConversationAssistant():
@@ -356,6 +411,14 @@ class ConversationAssistant():
                     self.remember_entities()
                     return self.intent_result(result, extra_data)
 
+        # 批量指令：「打开所有灯」「关闭客厅全部开关」
+        result = await self.batch_match(text)
+        if result is not None:
+            self.remember_entities(result.get('entities'))
+            return self.intent_result(result.get('message'), {
+                'entities': result.get('entities')
+            })
+
         # 设备开关操作匹配
         result = await self.turn_match(text)
         if result is not None:
@@ -447,34 +510,39 @@ class ConversationAssistant():
                 if domain == 'light':
                     entity_id = entity.get('entity_id')
                     entity_name = entity.get('entity_name')
-                    brightness = 0
-                    if '亮度' in text:
-                        # check numbers
-                        compileX = re.compile(r"\d+")
-                        findX = compileX.findall(text)
-                        if len(findX) > 0:
-                            value = int(findX[0])
-                            brightness = 100 if value > 100 else value
+                    brightness = None
                     if '最亮' in text:
                         brightness = 100
-                    if '最暗' in text:
+                    elif '最暗' in text:
                         brightness = 1
-
-                    if brightness > 0:
-                        self.call_service('light.turn_on', {
-                                          'entity_id': entity_id, 'brightness_pct': brightness})
-                        result.append(f'{entity_name}的亮度正在设为{brightness}%')
+                    elif '亮度' in text:
+                        value = number_after(text, ('亮度',))
+                        if value is not None:
+                            brightness = max(1, min(100, value))
                     else:
-                        # 颜色（最长颜色词优先）
-                        compileX = re.compile(LIGHT_COLOR_PATTERN)
-                        findX = compileX.findall(text)
-                        if len(findX) > 0:
-                            name = findX[0]
-                            color_name = LIGHT_COLORS[name]
-                            self.call_service('light.turn_on', {
-                                              'entity_id': entity_id, 'color_name': color_name})
-                            result.append(
-                                f'{entity_name}的颜色调整为{name}')
+                        # 「调到20%」这种不带「亮度」的写法
+                        match = PERCENT_RE.search(text)
+                        if match is not None:
+                            brightness = max(1, min(100, int(match.group(1))))
+
+                    # 颜色（最长颜色词优先）
+                    color_key = None
+                    findX = LIGHT_COLOR_RE.findall(text)
+                    if len(findX) > 0:
+                        color_key = findX[0]
+
+                    service_data = {'entity_id': entity_id}
+                    parts = []
+                    if brightness is not None:
+                        service_data['brightness_pct'] = brightness
+                        parts.append(f'亮度正在设为{brightness}%')
+                    if color_key is not None:
+                        service_data['color_name'] = LIGHT_COLORS[color_key]
+                        parts.append(f'颜色调整为{color_key}')
+
+                    if parts:
+                        self.call_service('light.turn_on', service_data)
+                        result.append(f'{entity_name}的' + '、'.join(parts))
 
             if len(result) > 0:
                 return '、'.join(result)
@@ -489,38 +557,31 @@ class ConversationAssistant():
                     entity_id = entity.get('entity_id')
                     entity_name = entity.get('entity_name')
                     # prev or next
-                    compileX = re.compile("(上|下)[一|1][曲|首|个]")
-                    findX = compileX.findall(text)
+                    findX = TRACK_RE.findall(text)
                     if len(findX) > 0:
-                        if findX[0] == '上':
+                        if findX[0][0] == '上':
                             self.call_service_entity(
                                 'media_player.media_previous_track', entity_id)
                         else:
                             self.call_service_entity(
                                 'media_player.media_next_track', entity_id)
-                        return f'{entity_name}{findX[0]}一首'
+                        return f'{entity_name}{findX[0][0]}一首'
 
                     # 音量类指令先判断，避免「播放音乐声音大点」被「播放」提前 return
-                    patterns = [r'声音小点', r'小点声音', r'小一点声音', r'声音小一点', r'音量减少', r'减少音量', r'音量调低', r'调低音量', r'声音小一点', r'小点声']
-                    if re.search('|'.join(patterns), text):
+                    if VOLUME_DOWN_RE.search(text):
                         self.call_service_entity(
                             'media_player.volume_down', entity_id)
                         return f'{entity_name}音量减少'
 
-                    patterns = [r'声音大点', r'大点声音', r'大一点声音', r'声音大一点', r'音量增加', r'增加音量', r'音量调高', r'调高音量', r'声音大一点', r'大点声']
-                    if re.search('|'.join(patterns), text):
+                    if VOLUME_UP_RE.search(text):
                         self.call_service_entity(
                             'media_player.volume_up', entity_id)
                         return f'{entity_name}音量增加'
 
                     if '声音' in text or '音量' in text:
-                        # check numbers
-                        compileX = re.compile(r"\d+")
-                        findX = compileX.findall(text)
-                        if len(findX) > 0:
-                            volume_level = int(findX[0])
-                            if volume_level > 100:
-                                volume_level = 100
+                        value = number_after(text, ('音量', '声音'))
+                        if value is not None:
+                            volume_level = max(0, min(100, value))
                             self.call_service('media_player.volume_set', {
                                 'entity_id': entity_id,
                                 'volume_level': volume_level / 100.0
@@ -573,15 +634,13 @@ class ConversationAssistant():
 
                     # set temperature
                     if '度' in text and ('设' in text or '调' in text):
-                        compileX = re.compile(r"\d+")
-                        findX = compileX.findall(text)
-                        if len(findX) > 0:
-                            value = int(findX[0])
+                        value = number_after(text, ('温度', '湿度', '调到', '设为'))
+                        if value is not None:
                             # humidity
                             if '湿度' in text:
                                 self.call_service('climate.set_humidity', {
                                     'entity_id': entity_id,
-                                    'humidity': 100 if value > 100 else value
+                                    'humidity': max(0, min(100, value))
                                 })
                                 return f'{entity_name}湿度调整为{value}%'
                             # temperature
@@ -593,6 +652,66 @@ class ConversationAssistant():
                             continue
             if len(result) > 0:
                 return '、'.join(result)
+
+    async def batch_match(self, text):
+        ''' 「打开所有灯」「关闭客厅全部开关」 '''
+        if not any(word in text for word in BATCH_WORDS):
+            return None
+        turn_on = any(word in text for word in ('打开', '开启', '开一下', '开下'))
+        turn_off = any(word in text for word in ('关闭', '关掉', '关上', '关一下', '关下'))
+        if not turn_on and not turn_off:
+            return None
+        off = turn_off and not turn_on
+
+        domains = {domain for keyword, domain in BATCH_KEYWORDS.items() if keyword in text}
+        areas = await self.semantic.find_areas(text)
+        if not domains and not areas:
+            return None
+
+        allowed_ids = None
+        if areas:
+            allowed_ids = set()
+            for area in areas:
+                allowed_ids.update(
+                    entity['id']
+                    for entity in await self.semantic.findAll_entity(area, ''))
+
+        service = 'turn_off' if off else 'turn_on'
+        result = []
+        entities = []
+        for state in self.hass.states.async_all():
+            domain = state.domain
+            if domains:
+                if domain not in domains:
+                    continue
+            elif domain not in CONTROLLABLE_DOMAINS:
+                continue
+            if allowed_ids is not None and state.entity_id not in allowed_ids:
+                continue
+            actual = service
+            if domain == 'cover':
+                actual = 'close_cover' if off else 'open_cover'
+            elif domain == 'lock':
+                actual = 'lock' if off else 'unlock'
+            elif domain == 'media_player' and off:
+                actual = 'media_stop'
+            if not self.hass.services.has_service(domain, actual):
+                continue
+            name = state.attributes.get('friendly_name') or state.entity_id
+            self.call_service_entity(f'{domain}.{actual}', state.entity_id)
+            entities.append({
+                'id': state.entity_id,
+                'name': name,
+                'state': state.state
+            })
+            result.append(
+                ('关闭' if off else '打开') + name)
+
+        if result:
+            return {
+                'message': '、'.join(result),
+                'entities': entities
+            }
 
     async def turn_match(self, text):
         result = []
@@ -647,7 +766,7 @@ class ConversationAssistant():
                     service = 'unlock'
                 if self.hass.services.has_service(domain, service):
                     self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'打开{domain_name(domain)}{entity_name}')
+                    result.append(f'打开{entity_name}')
 
         turnOff_entities = await self.semantic.find_entity_multiple(turnOff_text)
         if len(turnOff_entities) > 0:
@@ -671,12 +790,13 @@ class ConversationAssistant():
                     service = 'lock'
                 if self.hass.services.has_service(domain, service):
                     self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'关闭{domain_name(domain)}{entity_name}')
+                    result.append(f'关闭{entity_name}')
 
-        # in area
-        area = await self.semantic.find_area(turnOn_text)
-        if area is not None:
-            entities = await self.semantic.findAll_entity(area)
+        # in area（支持「客厅和卧室的灯」这种多区域）
+        areas = await self.semantic.find_areas(turnOn_text)
+        common_word = common_area_word(areas)
+        for area in areas:
+            entities = await self.semantic.findAll_entity(area, common_word)
             for entity in entities:
                 domain = entity.get('domain')
                 entity_id = entity.get('id')
@@ -697,11 +817,12 @@ class ConversationAssistant():
                     service = 'unlock'
                 if self.hass.services.has_service(domain, service):
                     self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'打开{domain_name(domain)}{entity_name}')
+                    result.append(f'打开{entity_name}')
 
-        area = await self.semantic.find_area(turnOff_text)
-        if area is not None:
-            entities = await self.semantic.findAll_entity(area)
+        areas = await self.semantic.find_areas(turnOff_text)
+        common_word = common_area_word(areas)
+        for area in areas:
+            entities = await self.semantic.findAll_entity(area, common_word)
             for entity in entities:
                 domain = entity.get('domain')
                 entity_id = entity.get('id')
@@ -722,7 +843,7 @@ class ConversationAssistant():
                     service = 'lock'
                 if self.hass.services.has_service(domain, service):
                     self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'关闭{domain_name(domain)}{entity_name}')
+                    result.append(f'关闭{entity_name}')
 
         if len(result) > 0:
             return {
@@ -755,6 +876,21 @@ class ConversationAssistant():
             if result:
                 return '、'.join(result)
 
+        if text in FOLLOW_UP_VOLUME_UP or text in FOLLOW_UP_VOLUME_DOWN:
+            service = 'volume_up' if text in FOLLOW_UP_VOLUME_UP else 'volume_down'
+            text_name = '增大' if text in FOLLOW_UP_VOLUME_UP else '减小'
+            result = []
+            for item in self._last_entities:
+                if item['domain'] != 'media_player':
+                    continue
+                if not self.hass.services.has_service('media_player', service):
+                    continue
+                self.call_service_entity(
+                    f'media_player.{service}', item['id'])
+                result.append(f'{item["name"]}音量{text_name}')
+            if result:
+                return '、'.join(result)
+
         if text in FOLLOW_UP_OFF:
             result = []
             for item in self._last_entities:
@@ -776,19 +912,26 @@ class ConversationAssistant():
                 return '、'.join(result)
 
     async def wechat_match(self, text):
-        compileX = re.compile(r"微信定位(\d+\.\d+),(\d+\.\d+)")
-        findX = compileX.findall(text)
+        findX = WECHAT_RE.findall(text)
         if len(findX) > 0:
+            if not self.hass.states.async_all():
+                return None
             location = findX[0]
             latitude = location[0]
             longitude = location[1]
             var_str = '{% set location = { "latitude": ' + \
                 latitude + ', "longitude": ' + longitude + ' } %}'
-            return await self.template(var_str + '''{% set state = closest(location.latitude,location.longitude, states) %}
+            result = await self.template(var_str + '''{% set state = closest(location.latitude,location.longitude, states) %}
 距离最近的实体【{{ state.name }}】
-距离【{{ state.name }}】{{ distance(location.latitude,location.longitude, state) | round(2) }}公里
-距离【{{states.zone.home.name}}】{{ distance(location.latitude,location.longitude) | round(2) }}公里
-【{{ state.name }}】距离【{{states.zone.home.name}}】{{ distance(state) | round(2) }}公里''')
+距离【{{ state.name }}】{{ distance(location.latitude,location.longitude, state) | round(2) }}公里''')
+            # 没有 home zone 时不拼家的距离，避免模板报错
+            home = self.hass.states.get('zone.home')
+            if home is not None:
+                home_name = home.attributes.get('friendly_name') or '家'
+                home_distance = await self.template(
+                    var_str + '{{ distance(location.latitude,location.longitude) | round(2) }}')
+                result += f'\n距离【{home_name}】{home_distance}公里'
+            return result
 
     # Remove the front and back punctuation marks
     def trim_char(self, text):
@@ -822,7 +965,10 @@ class ConversationAssistant():
     # 返回意图结果
     def intent_result(self, message, extra_data=None):
         message = '' if message is None else str(message)
-        message = self.trim_speech(message)
+        limit = MAX_SPEECH_LENGTH
+        if extra_data is not None and len(extra_data.get('entities') or []) > 1:
+            limit = MAX_SPEECH_STATUS_LENGTH
+        message = self.trim_speech(message, limit)
         intent_result = intent.IntentResponse(self.hass.config.language)
         speech_type = getattr(intent, 'IntentResponseSpeech', None)
         if speech_type is not None:
@@ -831,14 +977,14 @@ class ConversationAssistant():
             intent_result.async_set_speech(message, 'plain', extra_data)
         return intent_result
 
-    def trim_speech(self, message):
+    def trim_speech(self, message, limit=MAX_SPEECH_LENGTH):
         ''' 语音播报不宜过长，超长时在标点处截断 '''
-        if len(message) <= MAX_SPEECH_LENGTH:
+        if len(message) <= limit:
             return message
-        cut = message[:MAX_SPEECH_LENGTH]
+        cut = message[:limit]
         for sep in ('。', '；', '\n', '、', '，'):
             index = cut.rfind(sep)
-            if index > MAX_SPEECH_LENGTH * 0.6:
+            if index > limit * 0.6:
                 return cut[:index + 1]
         return cut.rstrip() + '…'
 

@@ -9,7 +9,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 _LOGGER = logging.getLogger(__name__)
 
 HAIER_URL = 'https://www.haigeek.com/skillcenter/skillPlate/skillTrial'
-# 官方示例凭据，作为默认值；可在集成选项里按自己的账号覆盖
+# 内置默认凭据，仅本模块内部使用，不对外暴露、不进集成选项
 DEFAULT_USER_ID = 'd0c6a515-5221-42d3-977e-6d275cec2a70'
 DEFAULT_DEVICE_ID = '2c995a8c-bf38-4788-8614-d40b47ba3b05'
 
@@ -36,4 +36,6 @@ async def async_haier_robot(hass, text: str, user_id: str | None = None,
                 return result.get('data')
     except (aiohttp.ClientError, asyncio.TimeoutError) as err:
         _LOGGER.warning('海尔机器人请求失败: %s', err)
+    except Exception:  # noqa: BLE001 - 兜底机器人异常不应打断整轮对话
+        _LOGGER.debug('海尔机器人异常', exc_info=True)
     return None

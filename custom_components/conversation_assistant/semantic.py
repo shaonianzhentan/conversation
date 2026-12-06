@@ -14,6 +14,11 @@ _LOGGER = logging.getLogger(__name__)
 STATE_CACHE_TTL = 2.0
 # 别名缓存时间（秒），registry 改动后最多 5 秒生效
 ALIAS_CACHE_TTL = 5.0
+# 名称/别名倒排索引缓存时间（秒）
+INDEX_CACHE_TTL = 5.0
+
+# 一句话里多个区域的分隔符
+AREA_SPLIT_RE = re.compile(r'和|、|还有|以及|跟|,|，')
 
 
 class Semantic():
@@ -30,36 +35,46 @@ class Semantic():
         self._states_cache = None
         self._areas_cache = None
         self._alias_cache = {}
+        self._index_cache = None
+        self._domains = set()
 
     # cache data
     async def update(self, text):
         entities = []
         self.areas = []
         # all state
-        states = self._all_states()
-        for state in states:
-            entity_id = state.entity_id
-            domain = split_entity_id(entity_id)[0]
-            if domain == text:
-                # 完全匹配到domain
-                return (0, domain)
+        self.states = self._all_states()
+        # 先确保索引与 domain 集合已建立
+        self._name_index()
 
+        # 完全匹配到 domain
+        if text and text in self._domains:
+            return (0, text)
+
+        # 用倒排索引找出命令里出现的实体（名称 / 别名）
+        matched_ids = self.lookup(text)
+        for entity_id in matched_ids:
+            state = self.hass.states.get(entity_id)
+            if state is None:
+                continue
             friendly_name = state.attributes.get('friendly_name')
-            if friendly_name != '' and friendly_name is not None:
-                if friendly_name in text or self.aliases_in(entity_id, text):
-                    entities.append({
-                        'domain': domain,
-                        'entity_id': entity_id,
-                        'entity_name': friendly_name,
-                        'state': state.state
-                    })
-        self.states = states
+            if friendly_name is None or friendly_name == '':
+                continue
+            entities.append({
+                'domain': split_entity_id(entity_id)[0],
+                'entity_id': entity_id,
+                'entity_name': friendly_name,
+                'state': state.state,
+                '_changed': state.last_changed or state.last_updated,
+            })
+
         # all area
         self.area_list = self._all_areas()
         for item in self.area_list:
             if item.name in text:
                 self.areas.append(item.name)
-        # sort words
+
+        # 名称长的优先，匹配过的名字从命令里删掉，避免「客厅灯」被「灯」重复占用
         entities.sort(reverse=True, key=lambda x: len(x['entity_name']))
         tmp_text = text
         for index, entity in enumerate(entities):
@@ -67,8 +82,16 @@ class Semantic():
             if entity_name in tmp_text:
                 tmp_text = tmp_text.replace(entity_name, '')
             else:
-                entities[index] = None
-        self.entities = list(filter(lambda x: x is not None, entities))
+                # 只命中别名时也要保留，并把别名从命令里剔除
+                alias = self.aliases_in(entity['entity_id'], tmp_text)
+                if alias:
+                    tmp_text = tmp_text.replace(alias, '')
+                else:
+                    entities[index] = None
+        entities = list(filter(lambda x: x is not None, entities))
+        for entity in entities:
+            entity.pop('_changed', None)
+        self.entities = entities
         self.extra_entities = list(map(lambda state: {
             'id': state['entity_id'],
             'name': state['entity_name'],
@@ -103,20 +126,18 @@ class Semantic():
 
     # 完全匹配
     def in_aliases(self, entity_id, name) -> bool:
-        aliases = self.get_aliases(entity_id)
-        return len(list(filter(lambda x: name in x, aliases))) > 0
+        return any(name in alias for alias in self.get_aliases(entity_id))
 
     # 模糊匹配
     def aliases_in(self, entity_id, name):
-        aliases = self.get_aliases(entity_id)
-        _list = list(filter(lambda x: x in name, aliases))
-        if len(_list) > 0:
-            return _list[0]
+        for alias in self.get_aliases(entity_id):
+            if alias in name:
+                return alias
+        return None
 
     # 完全匹配
     def equal_aliases(self, entity_id, name) -> bool:
-        aliases = self.get_aliases(entity_id)
-        return aliases.count(name) > 0
+        return self.get_aliases(entity_id).count(name) > 0
 
     def _all_states(self):
         ''' 带短缓存的全部状态快照 '''
@@ -139,31 +160,67 @@ class Semantic():
         self._areas_cache = (now + STATE_CACHE_TTL, areas)
         return areas
 
+    def _name_index(self):
+        ''' 名称 / 别名 → entity_id 倒排索引 '''
+        now = time.monotonic()
+        if self._index_cache is not None and self._index_cache[0] > now:
+            return self._index_cache[1]
+        index = {}
+        domains = set()
+        for state in self._all_states():
+            entity_id = state.entity_id
+            domains.add(split_entity_id(entity_id)[0])
+            name = state.attributes.get('friendly_name')
+            if name:
+                index.setdefault(name, set()).add(entity_id)
+            for alias in self.get_aliases(entity_id):
+                if alias:
+                    index.setdefault(alias, set()).add(entity_id)
+        self._domains = domains
+        self._index_cache = (now + INDEX_CACHE_TTL, index)
+        return index
+
+    def lookup(self, text):
+        ''' 找出命令里出现的实体 id '''
+        if not text:
+            return set()
+        index = self._name_index()
+        matched = set()
+        for key, entity_ids in index.items():
+            if key and key in text:
+                matched.update(entity_ids)
+        return matched
+
     async def ensure_states(self):
-        ''' 确保 self.states / area_list 已初始化 '''
+        ''' 确保 self.states / area_list / domains 已初始化 '''
         if not self.states:
             self.states = self._all_states()
         if not self.area_list:
             self.area_list = self._all_areas()
+        if not self._domains:
+            self._name_index()
 
     # match entity name
     async def find_entity(self, text):
         if not text:
             return None
         await self.ensure_states()
-        for state in self.states:
-            entity_id = state.entity_id
-            domain = entity_id.split('.')[0]
-            attributes = state.attributes
-            friendly_name = attributes.get('friendly_name')
-            if friendly_name != '' and friendly_name is not None:
-                if friendly_name in text or self.aliases_in(entity_id, text):
-                    return {
-                        'domain': domain,
-                        'entity_id': entity_id,
-                        'entity_name': friendly_name,
-                        'state': state.state
-                    }
+        best = None
+        for entity_id in self.lookup(text):
+            state = self.hass.states.get(entity_id)
+            if state is None:
+                continue
+            friendly_name = state.attributes.get('friendly_name')
+            if not friendly_name:
+                continue
+            if best is None or len(friendly_name) > len(best['entity_name']):
+                best = {
+                    'domain': split_entity_id(entity_id)[0],
+                    'entity_id': entity_id,
+                    'entity_name': friendly_name,
+                    'state': state.state
+                }
+        return best
 
     # match entity name
     async def find_entity_multiple(self, text):
@@ -172,17 +229,19 @@ class Semantic():
             return []
         await self.ensure_states()
         arr = []
-        for state in self.states:
-            entity_id = state.entity_id
+        for entity_id in self.lookup(text):
+            state = self.hass.states.get(entity_id)
+            if state is None:
+                continue
             friendly_name = state.attributes.get('friendly_name')
-            if friendly_name != '' and friendly_name is not None:
-                if friendly_name in text or self.aliases_in(entity_id, text):
-                    arr.append({
-                        'domain': entity_id.split('.')[0],
-                        'id': entity_id,
-                        'name': friendly_name,
-                        'state': state.state
-                    })
+            if not friendly_name:
+                continue
+            arr.append({
+                'domain': split_entity_id(entity_id)[0],
+                'id': entity_id,
+                'name': friendly_name,
+                'state': state.state
+            })
         arr.sort(reverse=True, key=lambda x: len(x['name']))
         tmp_text = text
         for index, entity in enumerate(arr):
@@ -201,57 +260,63 @@ class Semantic():
         if not name:
             return None
         await self.ensure_states()
-        arr = []
-        for state in self.states:
+
+        # 意图脚本（数量少，单独遍历）
+        for state in self.hass.states.async_all('script'):
             entity_id = state.entity_id
-            domain = entity_id.split('.')[0]
             attributes = state.attributes
             friendly_name = attributes.get('friendly_name')
-            if friendly_name is None or friendly_name == '':
+            if not friendly_name:
                 continue
+            extra_data = attributes.get('extra_data')
+            reply = attributes.get('reply')
+            intents = attributes.get('intents', [])
 
-            # 执行自定义脚本
-            if domain == 'script':
-                extra_data = attributes.get('extra_data')
-                reply = attributes.get('reply')
-                # 判断是否自定义匹配命令
-                intents = attributes.get('intents', [])
+            # 使用别名定义意图脚本
+            if '意图脚本' in friendly_name and len(intents) == 0:
+                intents = self.get_aliases(entity_id)
 
-                # 使用别名定义意图脚本
-                if '意图脚本' in friendly_name and len(intents) == 0:
-                    intents = self.get_aliases(entity_id)
-
-                if len(intents) > 0:
-                    for match_text in intents:
-                        match = create_matcher(match_text).match(name)
-                        if match is not None:
-                            return {
-                                'domain': domain,
-                                'entity_id': entity_id,
-                                'entity_name': friendly_name,
-                                'extra_data': extra_data,
-                                'reply': reply,
-                                'slots': {key: value for key, value in match.groupdict().items()}
-                            }
-
-                cmd = friendly_name.split('=')
-                if cmd.count(name) > 0:
+            for match_text in intents:
+                match = create_matcher(match_text).match(name)
+                if match is not None:
                     return {
-                        'domain': domain,
+                        'domain': 'script',
                         'entity_id': entity_id,
                         'entity_name': friendly_name,
                         'extra_data': extra_data,
-                        'reply': reply
+                        'reply': reply,
+                        'slots': {key: value for key, value in match.groupdict().items()}
                     }
-            if friendly_name == name or self.equal_aliases(entity_id, name):
-                arr.append({
-                    'domain': domain,
+
+            cmd = friendly_name.split('=')
+            if name in cmd:
+                return {
+                    'domain': 'script',
                     'entity_id': entity_id,
                     'entity_name': friendly_name,
-                    'state': state.state,
-                    'unit': attributes.get('unit_of_measurement', '')
-                })
-        if len(arr) > 0:
+                    'extra_data': extra_data,
+                    'reply': reply
+                }
+
+        # 精确匹配名称 / 别名
+        arr = []
+        for entity_id in self._name_index().get(name, set()):
+            state = self.hass.states.get(entity_id)
+            if state is None:
+                continue
+            attributes = state.attributes
+            friendly_name = attributes.get('friendly_name')
+            if not friendly_name:
+                continue
+            arr.append({
+                'domain': split_entity_id(entity_id)[0],
+                'entity_id': entity_id,
+                'entity_name': friendly_name,
+                'state': state.state,
+                'unit': attributes.get('unit_of_measurement', '')
+            })
+        if arr:
+            arr.sort(reverse=True, key=lambda x: x['entity_name'])
             return arr
 
     # match entity name
@@ -259,31 +324,35 @@ class Semantic():
         if not key:
             return None
         await self.ensure_states()
-        for state in self.states:
-            entity_id = state.entity_id
-            domain = entity_id.split('.')[0]
-            friendly_name = state.attributes.get('friendly_name')
-            if friendly_name != '' and friendly_name is not None:
-                if key in friendly_name or self.in_aliases(entity_id, key):
+        for name, entity_ids in self._name_index().items():
+            if key in name:
+                for entity_id in entity_ids:
+                    state = self.hass.states.get(entity_id)
+                    if state is None:
+                        continue
+                    friendly_name = state.attributes.get('friendly_name')
+                    if not friendly_name:
+                        continue
                     return {
-                        'domain': domain,
+                        'domain': split_entity_id(entity_id)[0],
                         'entity_id': entity_id,
                         'entity_name': friendly_name
                     }
 
     async def get_area(self, name):
         await self.ensure_states()
-        _list = list(filter(lambda item: item.name == name, self.area_list))
-        if len(_list) > 0:
-            return _list[0]
+        for item in self.area_list:
+            if item.name == name:
+                return item
 
-    async def findAll_entity(self, area):
+    async def findAll_entity(self, area, word=None):
         arr = []
         if area is not None:
             obj = await self.get_area(area.get('area_name'))
             if obj is not None:
-                words = area.get('area_words') or ('', '', '')
-                word = (words[2] or '').strip('的 ')
+                if word is None:
+                    words = area.get('area_words') or ('', '', '')
+                    word = (words[2] or '').strip('的 ')
                 entities = entity_registry.async_entries_for_area(
                     self.entity_registry, obj.id)
                 for entity in entities:
@@ -296,7 +365,7 @@ class Semantic():
                         continue
                     if word in friendly_name or self.in_aliases(entity_id, word):
                         arr.append({
-                            'domain': entity_id.split('.')[0],
+                            'domain': split_entity_id(entity_id)[0],
                             'id': entity_id,
                             'name': friendly_name,
                             'state': state.state
@@ -341,6 +410,25 @@ class Semantic():
                 'area_name': area,
                 'area_words': words
             }
+
+    async def find_areas(self, text):
+        ''' 一句话里的多个区域，如「客厅和卧室的灯」 '''
+        if not text:
+            return []
+        results = []
+        seen = set()
+        for segment in AREA_SPLIT_RE.split(text):
+            if not segment:
+                continue
+            area = await self.find_area(segment)
+            if area is None:
+                continue
+            name = area.get('area_name')
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            results.append(area)
+        return results
 
     def parser_match(self, text, find):
         if not text or not find:
