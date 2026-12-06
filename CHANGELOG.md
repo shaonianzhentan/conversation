@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-06 22:40 2026.12.6.2：海尔兜底凭据不再暴露到集成选项
+- 原因：用户明确要求「海尔是内置兜底用的，不要提到集成选项里」，避免把兜底能力变成可配置项。
+- 改动：移除选项页的 `haier_user_id` / `haier_device_id`；`conversation_assistant.py` 与 `entity_assistant.py` 直接调用内置默认凭据；`diagnostics.py` 去掉对应打码逻辑；`translations/en.json`、`translations/zh-Hans.json`、`strings.json` 与 README 同步删除这两项。`haier.py` 保留可选参数和内置默认值（仅内部可调，界面不暴露）。
+- 验证：`python -m py_compile` 通过；4 个 JSON 解析通过；组件目录 grep `haier_user_id|haier_device_id` 仅命中 `haier.py` 内部函数参数。
+- 备份：改动前 `e7a8b5f`（2026.12.6.1）。
+
 ## 2026-12-06 22:10 2026.12.6.1：按代码审查清单修复（必崩 bug + 解析修正 + 资源/工程清理）
 - 原因：审查发现 7 处会直接报错或静默失效的问题（`vars` 拼接、`hass.create_task` 在现行 HA 不存在、`Template.async_render` 未 await、duration 提醒 `strptime` 崩溃、实体/状态空值未防护、卸载 `KeyError`），另有颜色/音量/区域解析歧义与 HTTP 资源未复用等一批问题。
 - 改动：

@@ -17,7 +17,6 @@ HACS 添加自定义仓库 `https://github.com/shaonianzhentan/conversation`，�
 | 广播 | 通用媒体播放器（播放广播） |
 | 小爱音箱 | 小米米家小爱音箱 |
 | 小度音箱 | 小度音箱 |
-| 海尔机器人 userId / deviceId | 兜底机器人凭据，留空使用内置默认值 |
 
 ## 支持指令
 

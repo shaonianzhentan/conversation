@@ -19,8 +19,6 @@ class EntityAssistant:
         self.fm_id = config.get('fm_id')
         self.xiaoai_id = config.get('xiaoai_id')
         self.xiaodu_id = config.get('xiaodu_id')
-        self.haier_user_id = config.get('haier_user_id')
-        self.haier_device_id = config.get('haier_device_id')
 
     async def async_process(self, text):
         result = await self.async_calendar(text)
@@ -44,8 +42,8 @@ class EntityAssistant:
             return result, self.xiaodu_id
 
     async def async_haier(self, text):
-        return await async_haier_robot(
-            self.hass, text, self.haier_user_id, self.haier_device_id)
+        ''' 海尔机器人（内置兜底，凭据不对外暴露） '''
+        return await async_haier_robot(self.hass, text)
 
     def media_id(self, kind, kv):
         ''' 拼网易云私有协议 media_content_id '''

@@ -87,9 +87,6 @@ class OptionsFlowHandler(OptionsFlow):
             vol.Optional("fm_id", default=self._selected(options, media_entities, 'fm_id')): vol.In(media_entities),
             vol.Optional("xiaoai_id", default=self._selected(options, xiaoai_media_entities, 'xiaoai_id')): vol.In(xiaoai_media_entities),
             vol.Optional("xiaodu_id", default=self._selected(options, xiaodu_media_entities, 'xiaodu_id')): vol.In(xiaodu_media_entities),
-            # 海尔兜底机器人凭据，留空使用内置默认值
-            vol.Optional("haier_user_id", default=options.get('haier_user_id', '')): str,
-            vol.Optional("haier_device_id", default=options.get('haier_device_id', '')): str,
         })
         return self.async_show_form(step_id="user", data_schema=data_schema)
 

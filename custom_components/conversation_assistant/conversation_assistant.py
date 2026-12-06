@@ -807,14 +807,8 @@ class ConversationAssistant():
         return message
 
     async def haier_robot(self, text):
-        ''' 海尔机器人 '''
-        options = self.entry.options or {}
-        return await async_haier_robot(
-            self.hass,
-            text,
-            options.get('haier_user_id'),
-            options.get('haier_device_id'),
-        )
+        ''' 海尔机器人（内置兜底，凭据不对外暴露） '''
+        return await async_haier_robot(self.hass, text)
 
     # Parsing template
     async def template(self, message):

@@ -22,18 +22,14 @@
           "music_id": "音乐",
           "fm_id": "广播电台",
           "xiaoai_id": "小爱音箱",
-          "xiaodu_id": "小度音箱",
-          "haier_user_id": "海尔机器人 userId（可留空）",
-          "haier_device_id": "海尔机器人 deviceId（可留空）"
+          "xiaodu_id": "小度音箱"
         },
         "data_description": {
           "calendar_id": "用于创建提醒事件，选择「停止控制」表示不使用",
           "music_id": "网易云音乐媒体播放器",
           "fm_id": "通用媒体播放器，用于播放广播",
           "xiaoai_id": "小米米家小爱音箱",
-          "xiaodu_id": "小度音箱",
-          "haier_user_id": "内置规则和本地脚本都识别不了时调用的兜底机器人；留空使用内置默认凭据",
-          "haier_device_id": "同上，留空使用内置默认凭据"
+          "xiaodu_id": "小度音箱"
         }
       }
     },
