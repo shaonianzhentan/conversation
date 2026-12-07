@@ -9,7 +9,7 @@ from .device_control import _brightness_pct as brightness_pct
 from .device_control import build, expand_domain_targets
 from .domain_table import DOMAIN_ALIAS, DOMAIN_CAPS, caps_of, domain_by_alias
 from .haier import async_haier_robot
-from .intent_parser import is_query, parse
+from .intent_parser import ACTION_WORDS, is_query, parse
 from .normalizer import normalize
 from .semantic import Semantic
 from .state_text import WEATHER_STATE, state_text, text_for
@@ -47,6 +47,10 @@ COMPLAINT_WORDS = (
 )
 # 请求词：出现即视为「让我去做」，不与查询抢路
 REQUEST_WORDS = ('帮我', '请帮', '麻烦', '给我', '把', '替我')
+# 动作 → 最常见说法（反问后回填句子用）
+ACTION_WORD = {}
+for _word, _action in ACTION_WORDS:
+    ACTION_WORD.setdefault(_action, _word)
 
 # 天气状态中文说法统一放在 state_text 模块里
 
@@ -496,6 +500,10 @@ class ConversationAssistant():
         self._last_entities = []
         self._last_action = None
         self._pending = None
+        self._clarify = None
+        # 每个会话独立上下文（按 conversation_id 区分），最多保留 32 个
+        self._contexts = {}
+        self._contexts_limit = 32
 
     # 记录本轮实际控制的实体，用于「再亮一点」「关掉它」这类追问
     def remember_entities(self, entities=None):
@@ -511,8 +519,85 @@ class ConversationAssistant():
             })
         self._last_entities = items
 
+    # 取/存会话上下文：待确认动作、上一轮动作、上一轮实体、待澄清设备
+    def _load_context(self, key):
+        ctx = self._contexts.get(key) or {}
+        self._pending = ctx.get('pending')
+        self._last_entities = ctx.get('last_entities') or []
+        self._last_action = ctx.get('last_action')
+        self._clarify = ctx.get('clarify')
+
+    def _save_context(self, key):
+        self._contexts.pop(key, None)
+        self._contexts[key] = {
+            'pending': self._pending,
+            'last_entities': self._last_entities,
+            'last_action': self._last_action,
+            'clarify': self._clarify,
+        }
+        while len(self._contexts) > self._contexts_limit:
+            self._contexts.pop(next(iter(self._contexts)), None)
+
     # Voice service processing
-    async def async_process(self, text):
+    async def async_process(self, text, conversation_id=None):
+        key = conversation_id or '_default'
+        self._load_context(key)
+        try:
+            return await self._async_dispatch(text)
+        finally:
+            self._save_context(key)
+
+    async def _async_dispatch(self, text):
+        ''' 一句里既问状态又下命令时，按逗号拆开分别处理 '''
+        clauses = self._split_clauses(text)
+        if clauses:
+            parts = []
+            extra = None
+            for clause in clauses:
+                response = await self._async_process(clause)
+                say = self._speech_of(response)
+                if say:
+                    parts.append(say)
+                extra = extra or self._extra_of(response)
+            if parts:
+                return self.intent_result('；'.join(parts), extra)
+        return await self._async_process(text)
+
+    def _split_clauses(self, text):
+        parts = [part.strip() for part in re.split(r'[，,。；;！!]', text)
+                 if len(part.strip()) >= 2]
+        parts = [part for part in parts
+                 if part not in ('在吗', '在不在', '你好', '嗨', '嗯', '那个')]
+        if not (2 <= len(parts) <= 3):
+            return None
+        if not any(is_query(part) for part in parts):
+            return None
+        if not any(parse(part).action is not None
+                   or any(word in part for word in REQUEST_WORDS) for part in parts):
+            return None
+        return parts
+
+    @staticmethod
+    def _speech_of(response):
+        speech = getattr(response, 'speech', None)
+        if isinstance(speech, str):
+            return speech
+        if isinstance(speech, dict):
+            plain = speech.get('plain')
+            if isinstance(plain, dict):
+                return plain.get('speech')
+        return None
+
+    @staticmethod
+    def _extra_of(response):
+        speech = getattr(response, 'speech', None)
+        if isinstance(speech, dict):
+            plain = speech.get('plain')
+            if isinstance(plain, dict):
+                return plain.get('extra_data')
+        return None
+
+    async def _async_process(self, text):
         normalized = normalize(text)
         if normalized.cancel:
             self._pending = None
@@ -528,6 +613,12 @@ class ConversationAssistant():
             return self.intent_result('没有接收到控制命令')
 
         intent = parse(text, normalized)
+
+        # 上一轮反问「是哪个设备」：这轮点名了就接着办
+        if self._clarify is not None:
+            resolved = self._resolve_clarify(text, intent)
+            if resolved is not None:
+                text, intent = resolved
 
         # 有等待确认的动作时，只有「确认」才执行
         if self._pending is not None:
@@ -683,6 +774,11 @@ class ConversationAssistant():
         if result is not None:
             return result
 
+        # 动作有了、设备没锁定：反问是哪个，下一轮点名字直接办
+        result = self.clarify_action(text, intent)
+        if result is not None:
+            return result
+
         # 追问：「再亮一点」「关掉它」「声音大点」
         result = await self.follow_up_match(text, intent, normalized)
         if result is not None:
@@ -817,6 +913,7 @@ class ConversationAssistant():
         entities = []
         danger = []
         danger_names = []
+        danger_speech = []
 
         for state in states:
             domain = state.entity_id.split('.')[0]
@@ -840,6 +937,8 @@ class ConversationAssistant():
             if mapped in caps['dangerous'] and not intent.confirm:
                 danger.extend(built)
                 danger_names.append(name)
+                if say:
+                    danger_speech.append(say)
                 continue
             calls.extend(built)
             if say:
@@ -854,7 +953,8 @@ class ConversationAssistant():
         if danger:
             self._pending = {
                 'calls': danger,
-                'speech': [f'{"/".join(danger_names)}已经准备就绪'],
+                'speech': danger_speech
+                or [f'{"/".join(danger_names)}已经准备就绪'],
                 'entities': entities,
             }
             return self.intent_result(
@@ -879,6 +979,69 @@ class ConversationAssistant():
             self.call_service(service, data)
         speech = '、'.join(pending.get('speech') or []) or '好的，已执行'
         return self.intent_result(speech, {'entities': pending.get('entities') or []})
+
+    def clarify_action(self, text, intent):
+        ''' 有动作但没锁定设备：反问是哪个，并把候选记在本会话上下文 '''
+        if self._clarify is not None or intent.action is None or intent.query:
+            return None
+        key = text
+        for word in REQUEST_WORDS:
+            key = key.replace(word, '')
+        for word, _action in ACTION_WORDS:
+            key = key.replace(word, '')
+        key = key.strip('的了呢吗啊呀吧，。！!？? 　')
+        if not key:
+            return None
+        candidates = []
+        for state in self.hass.states.async_all():
+            domain = state.entity_id.split('.')[0]
+            caps = caps_of(domain)
+            if caps is None or caps['readonly']:
+                continue
+            name = state.attributes.get('friendly_name') or ''
+            if key in name:
+                candidates.append({'id': state.entity_id, 'name': name})
+        if not candidates or len(candidates) > 3:
+            return None
+        self._clarify = {
+            'action': intent.action,
+            'params': dict(intent.params),
+            'candidates': candidates,
+        }
+        names = '、'.join(item['name'] for item in candidates)
+        return self.intent_result(f'我不太确定你说的是哪个设备，是{names}吗？')
+
+    def _resolve_clarify(self, text, intent):
+        ''' 上一轮的反问：这轮说名字/序号/确认就接着执行 '''
+        clarify = self._clarify or {}
+        candidates = clarify.get('candidates') or []
+        chosen = None
+        stripped = text.strip('，。？！! ')
+        order = {'一': 0, '二': 1, '三': 2, '1': 0, '2': 1, '3': 2}
+        for char, position in order.items():
+            if stripped in (char, f'第{char}个', f'第{char}号') \
+                    and position < len(candidates):
+                chosen = candidates[position]
+                break
+        if chosen is None:
+            for item in candidates:
+                if item['name'] and item['name'] in text:
+                    chosen = item
+                    break
+        if chosen is None and intent.confirm and len(candidates) == 1:
+            chosen = candidates[0]
+        if chosen is None:
+            self._clarify = None
+            return None
+        self._clarify = None
+        action = clarify.get('action')
+        new_text = f'{chosen["name"]}{ACTION_WORD.get(action, "")}'
+        new_intent = parse(new_text)
+        for key, value in (clarify.get('params') or {}).items():
+            new_intent.params.setdefault(key, value)
+        if new_intent.action is None:
+            new_intent.action = action
+        return new_text, new_intent
 
     async def weather_match(self, text):
         ''' 天气查询：当前 / 一周 / 周末 / 明天 / 某天 / 几点 / 白天晚上 / 指标 / 穿衣带伞 '''

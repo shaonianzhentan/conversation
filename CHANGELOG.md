@@ -1,5 +1,16 @@
 # 变更记录
 
+## 2026-12-07 12:30 2026.12.7.7：按 conversation_id 存会话上下文，反问后接着办
+- 原因：用户提出「不确定就反问，下一轮用会话 ID 的上下文继续处理」。之前 `_pending/_last_entities/_last_action` 是集成级全局变量，多设备/多会话共用，也没法反问「是哪个设备」。
+- 改动：
+  - `conversation.py` 把 `user_input.conversation_id` 传给 `async_process`；`conversation_assistant.py` 改为 `async_process(text, conversation_id=None)`，每个会话在 `_contexts` 里独立存 `{pending, last_entities, last_action, clarify}`，最多 32 个（超出按插入顺序淘汰最早的）。
+  - 新增 `clarify_action()`：有动作但没锁定设备时，用去掉请求词/动作词后的关键词去实体名里找候选（≤3 个），反问「是前门吗？」并把动作、参数、候选存进该会话的 `clarify`。
+  - 新增 `_resolve_clarify()`：下一轮说设备名、`第一个/第二个`、或候选唯一时直接说「确认」，都能接着执行；换话题则丢弃澄清。
+  - 新增 `_split_clauses()` / `_async_dispatch()`：一句话里既有查询又有命令时按 `，。；！` 拆成 2~3 段分别跑再合并播报（问候语段会被丢掉）。
+  - 顺手修 `_run_pending()` 的播报：危险动作确认后原来念「前门已经准备就绪」，现在念真正的执行结果「前门已解锁」（`device_match` 收集 `danger_speech`）。
+- 验证：`py_compile`（conversation_assistant / conversation）通过；新增 `clarify_test.py` 多轮桩测全绿——①`前门锁着吗，把门打开`→「前门已上锁；……是前门吗？」②`前门`→确认提示 ③`确认`→`lock.unlock lock.front`、播报「前门已解锁」④`把门打开`→反问 ⑤`第一个`→确认提示 ⑥`确认`→执行 ⑦另一个会话 `确认` 不继承上条待确认（走闲聊）⑧`帮我把客厅灯打开，客厅温度多少`→「客厅灯已打开；客厅温度26.5°C」；`ca_test2.py` 全流程与单测、`state_test.py` 34 条、`stream_test.py` 均通过。
+- 备份：改动前 `708d2e4`（2026.12.7.6）。
+
 ## 2026-12-07 12:23 2026.12.7.6：修「在吗，帮我把灯打开」被当查询
 - 原因：推送前回归发现两句误判。①「在吗，帮我把客厅灯打开」：`在吗` 触发查询词、`开着` 又被当成 turn_on，`query_match` 抢答成「客厅灯关着」，灯没开；②「你好呀」经过问候词+语气词处理后只剩「呀」，闲聊拿不到原句。
 - 改动：

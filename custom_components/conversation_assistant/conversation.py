@@ -188,7 +188,8 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
             intent_response = conversation_assistant.intent_result(
                 message, {'entities': entities} if entities else None)
         else:
-            intent_response = await conversation_assistant.async_process(text)
+            intent_response = await conversation_assistant.async_process(
+                text, user_input.conversation_id)
 
         reply, extra_data = self._speech_parts(intent_response)
         if reply is not None:
