@@ -21,8 +21,6 @@ except Exception:  # noqa: BLE001 - 旧版本或测试环境没有该模块
 
 _LOGGER = logging.getLogger(__name__)
 
-# 只读域：查询可以，绝不下发服务
-READONLY_DOMAINS = {name for name, caps in DOMAIN_CAPS.items() if caps['readonly']}
 # 天气意图关键词（命中即走天气播报，不看实体名）
 WEATHER_WORDS = (
     '天气', '气温', '下雨', '下雪', '刮风', '风力', '雾霾',
@@ -47,6 +45,8 @@ COMPLAINT_WORDS = (
     '太暗', '好暗', '有点暗', '太黑', '好黑', '有点黑',
     '太冷', '好冷', '有点冷', '太热', '好热', '有点热',
 )
+# 请求词：出现即视为「让我去做」，不与查询抢路
+REQUEST_WORDS = ('帮我', '请帮', '麻烦', '给我', '把', '替我')
 
 # 天气状态中文说法统一放在 state_text 模块里
 
@@ -1088,9 +1088,11 @@ class ConversationAssistant():
         ''' 只读查询：绝不发服务 '''
         if not is_query(text):
             return None
-        # 有动作时只有在明显是问句（吗/没/状态/怎么样）才当查询，
-        # 「灯开着吗」里的「开着」会被当成 on，这里要放过
+        # 有动作时：带请求词（帮我/请/把…）一律按控制处理，
+        # 否则「在吗，帮我把灯打开」会被当成查询
         if intent is not None and intent.action is not None:
+            if any(word in text for word in REQUEST_WORDS):
+                return None
             asking = any(word in text for word in
                          ('吗', '没', '状态', '怎么样', '咋样', '什么', '几'))
             if not asking:

@@ -30,6 +30,11 @@ ASR_MAP = (
 )
 
 # ---- 客套 / 请求前缀，整词删除（按长度倒序） ----
+# 开头问候语：只删句首，避免把「电视在不在」里的「在不在」吃掉
+GREETING_PREFIX = ('在吗', '在不在', '你好', '小助手', '嗨')
+# 问候语后面只剩这些语气词时，整句当问候保留
+GREETING_TAIL = ('呀', '啊', '呢', '哦', '嘛', '吧', '哈', '喽', '哇')
+
 POLITE = (
     '可以帮我', '可不可以', '你帮我', '请帮我', '帮我', '给我',
     '麻烦你', '麻烦', '劳驾', '帮忙', '能不能', '请',
@@ -154,7 +159,16 @@ def normalize(raw: str) -> Normalized:
         result.notes.append('cancel')
         return result
 
-    # 4. 客套 / 请求前缀
+    # 4. 开头的问候语（「在吗，帮我把灯打开」）
+    for word in GREETING_PREFIX:
+        if text.startswith(word):
+            rest = text[len(word):].lstrip('，,。！!？? 　')
+            # 只剩语气词就别删，否则「你好呀」会变成「呀」
+            if rest and rest not in GREETING_TAIL:
+                text = rest
+            break
+
+    # 4b. 客套 / 请求前缀
     for word in POLITE:
         if word in text:
             text = text.replace(word, '')
