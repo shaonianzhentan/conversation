@@ -1,5 +1,15 @@
 # 变更记录
 
+## 2026-12-07 12:37 2026.12.7.8：危险确认收窄、候选>3 也反问、上下文加 TTL、子句共享实体
+- 原因：7.7 边界复核发现四个问题——①`CONFIRM_WORDS` 含「对」，待确认时一句「对，是卧室灯」就把前门解锁了；②候选超过 3 个直接放弃反问，落到闲聊；③`_contexts` 只有 32 个上限没有时间戳，很久前的待确认一句「确认」还会执行；④`前门锁着吗，把门打开` 前段已锁定前门，后段仍反问。
+- 改动（`conversation_assistant.py`）：
+  - 新增 `STRICT_CONFIRM` 与 `_is_strict_confirm()`：整句（去掉首尾标点和句末语气词）就是 确认/确定/执行吧/好的/可以/行 等才算确认；句子里带设备名、纠正内容一律不算。待确认分支改用该判定，且 `normalized.correction` 优先清掉待确认，避免误执行。
+  - `clarify_action()`：候选超过 3 个时只列前 3 个并补一句「都不是的话说一下具体名字」；完整候选存到 `clarify['all']`，`_resolve_clarify()` 按 `all` 匹配名字，用户说被藏起来的第 4、5 个也能直接执行。
+  - `_contexts` 每条加 `ts`，新增 `CONTEXT_TTL = 300`；`_load_context()` 超过 5 分钟就把 `pending`/`clarify` 清空（`last_entities`/`last_action` 保留用于「关掉它」这类追问）。
+  - 新增 `_target_key()`（去请求词/动作词的设备关键词，`clarify_action` 复用）；`device_match()` 没锁定实体时，用该关键词在上一轮实体里唯一命中就承接；`query_match()` 把句中点名的实体写入 `_last_entities`，让同句后段直接用上前段的设备。
+- 验证：`py_compile`（conversation_assistant / conversation）通过；`clarify_test.py` 9 组全绿——①`前门锁着吗，把门打开`→「前门已上锁；要给前门执行这个操作，说「确认」我再动」→`确认`→`lock.unlock lock.front`②`前门开一下`→`对，是卧室灯`→闲聊、**不下发 unlock**③`前门开一下`→`确认`→正常解锁④5 盏灯`把灯打开`→「是客厅灯、卧室灯、走廊灯吗，都不是的话说一下具体名字？」→`书房灯`→`light.turn_on light.desk`⑤`把门打开`→`第一个`→`确认`→解锁⑥待确认 `ts` 调到 400 秒前→`确认`→闲聊（不执行）⑦另一会话 `确认` 不继承⑧混合句拆句⑨普通单句/天气不受影响；`edge_test.py` A~D 复现全部转为安全行为；`ca_test2.py`、`state_test.py` 34 条、`stream_test.py` 全过。
+- 备份：改动前 `4e36e57`（2026.12.7.7）。
+
 ## 2026-12-07 12:30 2026.12.7.7：按 conversation_id 存会话上下文，反问后接着办
 - 原因：用户提出「不确定就反问，下一轮用会话 ID 的上下文继续处理」。之前 `_pending/_last_entities/_last_action` 是集成级全局变量，多设备/多会话共用，也没法反问「是哪个设备」。
 - 改动：

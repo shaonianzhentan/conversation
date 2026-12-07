@@ -1,6 +1,7 @@
 import inspect
 import logging
 import re
+import time
 from datetime import datetime, timedelta
 
 from homeassistant.helpers import intent, template
@@ -51,6 +52,11 @@ REQUEST_WORDS = ('帮我', '请帮', '麻烦', '给我', '把', '替我')
 ACTION_WORD = {}
 for _word, _action in ACTION_WORDS:
     ACTION_WORD.setdefault(_action, _word)
+# 危险动作确认只认整句确认词，避免「对，是卧室灯」误触发
+STRICT_CONFIRM = ('确认', '确定', '确认执行', '执行吧', '执行', '就这个', '没错',
+                  '好的', '好', '可以', '行', '嗯')
+# 会话上下文有效期（秒）：待确认动作与待澄清设备超时自动作废
+CONTEXT_TTL = 300
 
 # 天气状态中文说法统一放在 state_text 模块里
 
@@ -522,6 +528,9 @@ class ConversationAssistant():
     # 取/存会话上下文：待确认动作、上一轮动作、上一轮实体、待澄清设备
     def _load_context(self, key):
         ctx = self._contexts.get(key) or {}
+        # 超时的待确认/待澄清作废，避免隔很久说「确认」还执行旧动作
+        if ctx and time.time() - ctx.get('ts', 0) > CONTEXT_TTL:
+            ctx = dict(ctx, pending=None, clarify=None)
         self._pending = ctx.get('pending')
         self._last_entities = ctx.get('last_entities') or []
         self._last_action = ctx.get('last_action')
@@ -534,6 +543,7 @@ class ConversationAssistant():
             'last_entities': self._last_entities,
             'last_action': self._last_action,
             'clarify': self._clarify,
+            'ts': time.time(),
         }
         while len(self._contexts) > self._contexts_limit:
             self._contexts.pop(next(iter(self._contexts)), None)
@@ -620,11 +630,14 @@ class ConversationAssistant():
             if resolved is not None:
                 text, intent = resolved
 
-        # 有等待确认的动作时，只有「确认」才执行
+        # 有等待确认的动作时，只有整句确认词才执行（「对，是卧室灯」不算）
         if self._pending is not None:
-            if intent.confirm:
+            if normalized.correction:
+                self._pending = None
+            elif self._is_strict_confirm(text):
                 return self._run_pending()
-            self._pending = None
+            else:
+                self._pending = None
 
         # update cache data
         result = await self.semantic.update(text)
@@ -877,6 +890,16 @@ class ConversationAssistant():
             states = expand_domain_targets(
                 self.hass.states.async_all(), domains, allowed)
 
+        # 同一句拆出来的后段：「前门锁着吗，把门打开」里「门」承接上一段的前门
+        if not states and self._last_entities:
+            key = self._target_key(text)
+            matched = [item for item in self._last_entities
+                       if key and item.get('name') and key in item['name']]
+            if len(matched) == 1:
+                state = self.hass.states.get(matched[0]['id'])
+                if state is not None:
+                    states = [state]
+
         if not states:
             return None
 
@@ -980,16 +1003,29 @@ class ConversationAssistant():
         speech = '、'.join(pending.get('speech') or []) or '好的，已执行'
         return self.intent_result(speech, {'entities': pending.get('entities') or []})
 
-    def clarify_action(self, text, intent):
-        ''' 有动作但没锁定设备：反问是哪个，并把候选记在本会话上下文 '''
-        if self._clarify is not None or intent.action is None or intent.query:
-            return None
+    def _is_strict_confirm(self, text):
+        ''' 只有整句就是确认词才算确认，句子里带别的信息一律不算 '''
+        cleaned = text.strip(' ，,。.！!？?　')
+        for tail in ('吧', '呀', '啊', '哦', '呢'):
+            if cleaned.endswith(tail) and len(cleaned) > len(tail):
+                cleaned = cleaned[:-len(tail)]
+        return cleaned in STRICT_CONFIRM
+
+    @staticmethod
+    def _target_key(text):
+        ''' 去掉请求词/动作词后剩下的设备关键词（「把门打开」→「门」） '''
         key = text
         for word in REQUEST_WORDS:
             key = key.replace(word, '')
         for word, _action in ACTION_WORDS:
             key = key.replace(word, '')
-        key = key.strip('的了呢吗啊呀吧，。！!？? 　')
+        return key.strip('的了呢吗啊呀吧，。！!？? 　')
+
+    def clarify_action(self, text, intent):
+        ''' 有动作但没锁定设备：反问是哪个，并把候选记在本会话上下文 '''
+        if self._clarify is not None or intent.action is None or intent.query:
+            return None
+        key = self._target_key(text)
         if not key:
             return None
         candidates = []
@@ -1001,20 +1037,28 @@ class ConversationAssistant():
             name = state.attributes.get('friendly_name') or ''
             if key in name:
                 candidates.append({'id': state.entity_id, 'name': name})
-        if not candidates or len(candidates) > 3:
+        if not candidates:
             return None
+        all_candidates = candidates
+        shown = candidates[:3]
+        more = len(all_candidates) - len(shown)
         self._clarify = {
             'action': intent.action,
             'params': dict(intent.params),
-            'candidates': candidates,
+            'candidates': shown,
+            'all': all_candidates,
         }
-        names = '、'.join(item['name'] for item in candidates)
-        return self.intent_result(f'我不太确定你说的是哪个设备，是{names}吗？')
+        names = '、'.join(item['name'] for item in shown)
+        tail = '，都不是的话说一下具体名字' if more else ''
+        return self.intent_result(
+            f'我不太确定你说的是哪个设备，是{names}吗{tail}？')
 
     def _resolve_clarify(self, text, intent):
         ''' 上一轮的反问：这轮说名字/序号/确认就接着执行 '''
         clarify = self._clarify or {}
         candidates = clarify.get('candidates') or []
+        # 名字匹配要覆盖被藏起来的那几个候选
+        pool = clarify.get('all') or candidates
         chosen = None
         stripped = text.strip('，。？！! ')
         order = {'一': 0, '二': 1, '三': 2, '1': 0, '2': 1, '3': 2}
@@ -1024,7 +1068,7 @@ class ConversationAssistant():
                 chosen = candidates[position]
                 break
         if chosen is None:
-            for item in candidates:
+            for item in pool:
                 if item['name'] and item['name'] in text:
                     chosen = item
                     break
@@ -1268,6 +1312,14 @@ class ConversationAssistant():
             states.append(state)
         if not states:
             return None
+        # 记住这轮问到的实体，便于同句后段「把门打开」直接承接
+        asked = [state for state in states if (
+            state.attributes.get('friendly_name') or '') in text]
+        if asked:
+            self.remember_entities([{
+                'id': state.entity_id,
+                'name': state.attributes.get('friendly_name') or state.entity_id,
+            } for state in asked])
 
         parts = []
         for state in states[:5]:
