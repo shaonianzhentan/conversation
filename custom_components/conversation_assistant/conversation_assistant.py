@@ -1,6 +1,7 @@
 import inspect
 import logging
 import re
+from datetime import datetime, timedelta
 
 from homeassistant.helpers import intent, template
 
@@ -12,6 +13,11 @@ from .intent_parser import is_query, parse
 from .normalizer import normalize
 from .semantic import Semantic
 
+try:
+    from homeassistant.util import dt as dt_util
+except Exception:  # noqa: BLE001 - 旧版本或测试环境没有该模块
+    dt_util = None
+
 _LOGGER = logging.getLogger(__name__)
 
 # 只读域：查询可以，绝不下发服务
@@ -20,7 +26,19 @@ READONLY_DOMAINS = {name for name, caps in DOMAIN_CAPS.items() if caps['readonly
 WEATHER_WORDS = (
     '天气', '气温', '下雨', '下雪', '刮风', '风力', '雾霾',
     '紫外线', '空气质量', '带伞', '穿什么', '冷不冷', '热不热', '湿度',
+    '温度', '多少度', '几度', '预报', '一周', '几天', '体感', '露点',
+    '气压', '能见度', '降水量', '降水概率', '云量', '阵风', '日出', '日落',
+    '风大', '大风', '有风', '风向', '往哪吹', '吹哪边',
+    '潮', '闷', '干不干',
 )
+# 星期说法
+WEEKDAY_WORDS = {
+    '一': 0, '二': 1, '三': 2, '四': 3, '五': 4, '六': 5, '日': 6, '天': 6,
+}
+WIND_DIRECTIONS = ('北', '东北', '东', '东南', '南', '西南', '西', '西北')
+# 下雨/下雪的天气状态
+RAIN_STATES = ('rainy', 'pouring', 'lightning', 'lightning-rainy',
+               'snowy', 'snowy-rainy', 'hail')
 # 隐含意图（「屋里太暗了」→ 开灯）默认开启，改 False 可整体关掉
 IMPLIED_INTENT = True
 # 抱怨式表达：不当成「调亮度/调温」，交给隐含意图
@@ -182,8 +200,11 @@ DOMAIN_NAMES = {
 MAX_SPEECH_LENGTH = 160
 # 状态查询类回复可以长一些（多实体列表）
 MAX_SPEECH_STATUS_LENGTH = 300
-# 天气预报最多念几天
-MAX_FORECAST_DAYS = 2
+# 天气预报最多取几天（一周）与最多念几天
+MAX_WEATHER_FORECAST = 8
+MAX_FORECAST_DAYS = 7
+# 天气播报可以比普通回复长
+MAX_WEATHER_SPEECH_LENGTH = 320
 
 FOLLOW_UP_LIGHT_UP = ('再亮一点', '亮一点', '再亮一些', '亮一些')
 FOLLOW_UP_LIGHT_DOWN = ('再暗一点', '暗一点', '再暗一些', '暗一些')
@@ -313,6 +334,171 @@ def map_action(domain, action, text, params):
     if domain == 'counter' and action in ('on', 'set'):
         return 'set'
     return action
+
+
+# ---------------- 天气小工具 ----------------
+def weather_today():
+    ''' 当前日期（跟随 HA 时区） '''
+    if dt_util is not None:
+        try:
+            return dt_util.now().date()
+        except Exception:  # noqa: BLE001
+            pass
+    return datetime.now().date()
+
+
+def weather_moment(value):
+    ''' 解析预报时间，失败返回 None '''
+    if not value:
+        return None
+    text = str(value).replace('Z', '+00:00')
+    for parser in (datetime.fromisoformat,):
+        try:
+            return parser(text)
+        except ValueError:
+            continue
+    try:
+        return datetime.strptime(text[:19], '%Y-%m-%dT%H:%M:%S')
+    except ValueError:
+        return None
+
+
+def weather_day_label(moment, today):
+    ''' 今天 / 明天 / 后天 / 周X '''
+    if moment is None:
+        return ''
+    delta = (moment.date() - today).days
+    if delta == 0:
+        return '今天'
+    if delta == 1:
+        return '明天'
+    if delta == 2:
+        return '后天'
+    return '周' + WEEKDAY_WORDS_INV[moment.weekday()]
+
+
+WEEKDAY_WORDS_INV = ('一', '二', '三', '四', '五', '六', '日')
+
+
+def weather_clock(moment):
+    ''' 12:30 这种时间点 '''
+    if moment is None:
+        return ''
+    return f'{moment.hour}点{moment.minute:02d}分'
+
+
+def wind_direction(bearing):
+    if bearing is None:
+        return None
+    try:
+        index = int((float(bearing) % 360 + 22.5) // 45) % 8
+    except (TypeError, ValueError):
+        return None
+    return WIND_DIRECTIONS[index]
+
+
+CN_DAY_NUMBERS = {'一': 1, '两': 2, '二': 2, '三': 3, '四': 4,
+                  '五': 5, '六': 6, '七': 7}
+
+
+def parse_day_count(text):
+    ''' 「一周」「三天」「5天」→ 天数；避开「周三天气」这种误判 '''
+    if '一周' in text or '一星期' in text or '一个星期' in text:
+        return 7
+    match = re.search(r'([一两二三四五六七1-7])\s*天(?!气)', text)
+    if match is None:
+        return 0
+    value = match.group(1)
+    return int(value) if value.isdigit() else CN_DAY_NUMBERS[value]
+
+
+def parse_weekdays(text):
+    ''' 「周三」「星期三」「礼拜天」→ [0-6]，支持「周六周日」 '''
+    days = []
+    for pattern in (r'周([一二三四五六日天])', r'星期([一二三四五六日天])',
+                    r'礼拜([一二三四五六日天])'):
+        for match in re.finditer(pattern, text):
+            day = WEEKDAY_WORDS[match.group(1)]
+            if day not in days:
+                days.append(day)
+    return days
+
+
+def parse_weekday(text):
+    ''' 兼容单星期的旧调用 '''
+    days = parse_weekdays(text)
+    return days[0] if days else None
+
+
+def clothing_advice(high):
+    ''' 按最高温给穿衣建议 '''
+    if high is None:
+        return None
+    if high >= 30:
+        return '短袖就行'
+    if high >= 24:
+        return '短袖或薄长袖'
+    if high >= 18:
+        return '薄外套'
+    if high >= 12:
+        return '外套'
+    return '厚外套'
+
+
+def pick_forecast(text, pairs, today, forecast_type, daily_count, weekdays):
+    ''' 按句子选要念哪几段预报：一周 / 周末 / 下周 / 周X / 明天 / 白天晚上 / 几点 '''
+    if forecast_type == 'hourly':
+        return pairs[:6], 'hourly'
+    if forecast_type == 'twice_daily':
+        is_day = any(word in text for word in ('白天', '上午', '下午'))
+        is_night = any(word in text for word in ('晚上', '夜间'))
+        if is_day or is_night:
+            wanted = [pair for pair in pairs
+                      if bool(pair[1].get('is_daytime')) == is_day]
+            return (wanted or pairs)[:2], 'twice_daily'
+        return pairs[:2], 'twice_daily'
+
+    dated = [pair for pair in pairs if pair[0] is not None]
+    if '周末' in text:
+        return [pair for pair in dated if pair[0].weekday() >= 5][:2], 'daily'
+    if '下周' in text:
+        start = today + timedelta(days=7 - today.weekday())
+        end = start + timedelta(days=7)
+        return [pair for pair in dated
+                if start <= pair[0].date() < end][:7], 'daily'
+    if '这周' in text or '本周' in text:
+        end = today + timedelta(days=6 - today.weekday())
+        return [pair for pair in dated if pair[0].date() <= end], 'daily'
+    if weekdays:
+        return [pair for pair in dated
+                if pair[0].weekday() in weekdays][:len(weekdays)], 'daily'
+    if '大后天' in text:
+        return [pair for pair in dated if (pair[0].date() - today).days == 3][:1], 'daily'
+    if '后天' in text:
+        return [pair for pair in dated if (pair[0].date() - today).days == 2][:1], 'daily'
+    if '明天' in text:
+        return [pair for pair in dated if (pair[0].date() - today).days == 1][:1], 'daily'
+    if '今天' in text:
+        return [pair for pair in dated if (pair[0].date() - today).days == 0][:1], 'daily'
+    if daily_count:
+        return pairs[:daily_count], 'daily'
+    if '冷不冷' in text or '热不热' in text:
+        today_item = [pair for pair in dated
+                      if (pair[0].date() - today).days == 0]
+        if today_item:
+            return today_item[:1], 'daily'
+    return pairs[:2], 'daily'
+
+
+def sensor_by_keyword(hass, keywords):
+    ''' 按名称找只读传感器（空气质量、紫外线等） '''
+    for state in hass.states.async_all():
+        if not state.entity_id.startswith('sensor.'):
+            continue
+        name = state.attributes.get('friendly_name') or ''
+        if any(keyword.lower() in name.lower() for keyword in keywords):
+            return state
+    return None
 
 
 class ConversationAssistant():
@@ -514,7 +700,7 @@ class ConversationAssistant():
         # 天气
         result = await self.weather_match(text)
         if result is not None:
-            return self.intent_result(result)
+            return self.intent_result(result, None, MAX_WEATHER_SPEECH_LENGTH)
 
         # 只读查询
         result = await self.query_match(text)
@@ -530,7 +716,7 @@ class ConversationAssistant():
         message = await self.chat_robot(text)
         return self.intent_result(message)
 
-    async def async_forecast(self, entity_id, attributes):
+    async def async_forecast(self, entity_id, attributes, forecast_type='daily'):
         ''' 获取天气预报：优先走 weather.get_forecasts 服务 '''
         forecast = []
         if self.hass.services.has_service('weather', 'get_forecasts'):
@@ -538,17 +724,17 @@ class ConversationAssistant():
                 response = await self.hass.services.async_call(
                     'weather',
                     'get_forecasts',
-                    {'entity_id': entity_id, 'type': 'daily'},
+                    {'entity_id': entity_id, 'type': forecast_type},
                     blocking=True,
                     return_response=True,
                 )
                 forecast = (response or {}).get(entity_id, {}).get('forecast', [])
             except Exception as err:  # noqa: BLE001 - 单个实体失败不影响其余回复
                 _LOGGER.debug('读取天气预报失败 %s: %s', entity_id, err)
-        if not forecast:
+        if not forecast and forecast_type == 'daily':
             # 兼容仍然暴露 forecast 属性的旧实体
             forecast = attributes.get('forecast', []) or []
-        return list(forecast)[:MAX_FORECAST_DAYS]
+        return list(forecast)[:MAX_WEATHER_FORECAST]
 
     # ---------------- 统一设备控制 ----------------
     async def _collect_targets(self, text):
@@ -703,13 +889,34 @@ class ConversationAssistant():
         return self.intent_result(speech, {'entities': pending.get('entities') or []})
 
     async def weather_match(self, text):
-        ''' 天气查询：「今天天气怎么样」「明天要下雨吗」「湿度多少」 '''
+        ''' 天气查询：当前 / 一周 / 周末 / 明天 / 某天 / 几点 / 白天晚上 / 指标 / 穿衣带伞 '''
         if not any(word in text for word in WEATHER_WORDS):
             return None
         # 句子里已经点名了别的设备（空调湿度、加湿器），交给设备路径
         if any(entity.get('domain') not in ('weather', None)
                for entity in self.semantic.entities):
             return None
+
+        # 日出日落走 sun.sun
+        if '日出' in text or '日落' in text:
+            sun = self.hass.states.get('sun.sun')
+            if sun is None:
+                return None
+            is_dawn = '日出' in text
+            moment = weather_moment(
+                sun.attributes.get('next_dawn' if is_dawn else 'next_dusk'))
+            if moment is None:
+                return None
+            return f'{"日出" if is_dawn else "日落"}时间{weather_clock(moment)}'
+
+        # 空气质量优先用专用传感器
+        if '空气质量' in text or 'pm2.5' in text.lower():
+            sensor = sensor_by_keyword(self.hass, ('空气质量', 'pm2.5', 'aqi'))
+            if sensor is None:
+                return '没有找到空气质量传感器，监测不到'
+            unit = sensor.attributes.get('unit_of_measurement') or ''
+            label = sensor.attributes.get('friendly_name') or sensor.entity_id
+            return f'{label}{sensor.state}{unit}'
 
         states = [state for state in self.hass.states.async_all()
                   if state.entity_id.startswith('weather.')
@@ -747,48 +954,143 @@ class ConversationAssistant():
         attributes = state.attributes
         name = attributes.get('friendly_name') or '天气'
         unit = attributes.get('temperature_unit') or '°C'
+        today = weather_today()
         parts = [f'{name}{WEATHER_STATE.get(state.state, state.state)}']
 
         temperature = attributes.get('temperature')
         if temperature is not None:
             parts.append(f'现在{temperature}{unit}')
 
+        apparent = attributes.get('apparent_temperature')
+        if apparent is not None and ('体感' in text or '感觉' in text):
+            parts.append(f'体感{apparent}{unit}')
+
         humidity = attributes.get('humidity')
         if humidity is not None and ('湿度' in text or '潮' in text):
             parts.append(f'湿度{humidity}%')
 
+        if '风' in text or '阵风' in text:
+            speed = attributes.get('wind_speed')
+            gust = attributes.get('wind_gust_speed')
+            speed_unit = attributes.get('wind_speed_unit') or ''
+            direction = wind_direction(attributes.get('wind_bearing'))
+            if speed is not None:
+                if direction:
+                    parts.append(f'{direction}风{speed}{speed_unit}')
+                else:
+                    parts.append(f'风速{speed}{speed_unit}')
+            if gust is not None and '阵风' in text:
+                parts.append(f'阵风{gust}{speed_unit}')
+
         metrics = (
-            ('wind_speed', '风速', attributes.get('wind_speed_unit') or ''),
+            ('dew_point', '露点', unit),
             ('pressure', '气压', attributes.get('pressure_unit') or ''),
             ('visibility', '能见度', attributes.get('visibility_unit') or ''),
-            ('uv_index', '紫外线', ''),
-            ('dew_point', '露点', unit),
+            ('cloud_coverage', '云量', '%'),
         )
         for key, label, suffix in metrics:
             if label in text and attributes.get(key) is not None:
                 parts.append(f'{label}{attributes[key]}{suffix}')
 
-        want_forecast = any(word in text for word in
-                            ('明天', '后天', '未来', '预报', '带伞', '穿什么'))
-        if want_forecast:
-            forecast = await self.async_forecast(state.entity_id, attributes)
-            for index, item in enumerate(forecast[:2]):
-                date = '明天' if index == 0 else '后天'
-                condition = WEATHER_STATE.get(item.get('condition'), item.get('condition'))
-                message = f'{date}{condition}'
-                if item.get('temperature') is not None:
-                    message += f'最高{item["temperature"]}{unit}'
-                if item.get('templow') is not None:
-                    message += f'最低{item["templow"]}{unit}'
-                if item.get('precipitation_probability') is not None:
-                    message += f'降水概率{item["precipitation_probability"]}%'
-                parts.append(message)
-        elif '雨' in text and state.state not in (
-                'rainy', 'pouring', 'lightning', 'lightning-rainy',
-                'snowy', 'snowy-rainy'):
-            parts.append('现在没在下雨')
+        uv_index = attributes.get('uv_index')
+        if ('紫外线' in text or '晒' in text) and uv_index is not None:
+            parts.append(f'紫外线{uv_index}')
+
+        # 预报范围
+        forecast_type = 'daily'
+        if any(word in text for word in ('几点', '什么时候', '每小时', '接下来')):
+            forecast_type = 'hourly'
+        elif any(word in text for word in ('白天', '晚上', '上午', '下午', '夜间')):
+            forecast_type = 'twice_daily'
+
+        daily_count = parse_day_count(text)
+
+        weekday = parse_weekdays(text)
+        want_forecast = bool(daily_count) or bool(weekday) or any(
+            word in text for word in (
+                '明天', '后天', '大后天', '今天', '周末', '这周', '本周', '下周',
+                '未来', '预报', '带伞', '穿什么', '穿啥', '白天', '晚上',
+                '上午', '下午', '夜间', '几点', '什么时候', '接下来',
+                '冷不冷', '热不热'))
+
+        if not want_forecast:
+            if '雨' in text and state.state not in RAIN_STATES:
+                parts.append('现在没在下雨')
+            return '，'.join(parts)
+
+        forecast = await self.async_forecast(
+            state.entity_id, attributes, forecast_type)
+        pairs = [(weather_moment(item.get('datetime')), item) for item in forecast]
+        if not pairs:
+            parts.append('没有拿到预报数据')
+            return '，'.join(parts)
+
+        picked, _ = pick_forecast(
+            text, pairs, today, forecast_type, daily_count, weekday)
+        if not picked:
+            parts.append('没有查到这段的预报')
+            return '，'.join(parts)
+
+        ask_rain = '雨' in text or '降水' in text or '带伞' in text
+        night_word = '晚上' in text or '夜间' in text
+        days = []
+        for moment, item in picked:
+            condition = WEATHER_STATE.get(
+                item.get('condition'), item.get('condition') or '')
+            if forecast_type == 'hourly':
+                label = weather_clock(moment)
+                high, low = item.get('temperature'), None
+            elif forecast_type == 'twice_daily':
+                label = weather_day_label(moment, today) + ('晚上' if night_word else '白天')
+                high, low = item.get('temperature'), None
+            else:
+                label = weather_day_label(moment, today)
+                high = item.get('temperature')
+                low = item.get('templow')
+            message = f'{label}{condition}'
+            if high is not None and low is not None:
+                message += f'{high}/{low}{unit}'
+            elif high is not None:
+                message += f'{high}{unit}'
+            probability = item.get('precipitation_probability')
+            if probability is not None and (ask_rain or probability >= 40):
+                message += f'降水{probability}%'
+            days.append(message)
+
+        if daily_count and len(days) < daily_count:
+            parts.append(f'只查到了{len(days)}天')
+        parts.extend(days)
+
+        highs = [item.get('temperature') for _, item in picked
+                 if item.get('temperature') is not None]
+        lows = [item.get('templow') for _, item in picked
+                if item.get('templow') is not None]
+        if '带伞' in text:
+            wet = any((item.get('precipitation_probability') or 0) >= 40
+                      or item.get('condition') in RAIN_STATES
+                      for _, item in picked)
+            parts.append('记得带伞' if wet else '不用带伞')
+        if '穿什么' in text or '穿啥' in text:
+            advice = clothing_advice(max(highs) if highs else None)
+            if advice:
+                parts.append(advice)
+        if '冷不冷' in text:
+            if lows and min(lows) <= 5:
+                parts.append('挺冷的，注意保暖')
+            elif lows and min(lows) <= 12:
+                parts.append('有点凉，加件外套')
+            else:
+                parts.append('不算冷')
+        if '热不热' in text:
+            if highs and max(highs) >= 30:
+                parts.append('挺热的，注意防暑')
+            elif highs and max(highs) >= 25:
+                parts.append('有点热')
+            else:
+                parts.append('不算热')
 
         return '，'.join(parts)
+
 
     async def query_match(self, text):
         ''' 只读查询：绝不发服务 '''
@@ -996,11 +1298,12 @@ class ConversationAssistant():
         return result
 
     # 返回意图结果
-    def intent_result(self, message, extra_data=None):
+    def intent_result(self, message, extra_data=None, limit=None):
         message = '' if message is None else str(message)
-        limit = MAX_SPEECH_LENGTH
-        if extra_data is not None and len(extra_data.get('entities') or []) > 1:
-            limit = MAX_SPEECH_STATUS_LENGTH
+        if limit is None:
+            limit = MAX_SPEECH_LENGTH
+            if extra_data is not None and len(extra_data.get('entities') or []) > 1:
+                limit = MAX_SPEECH_STATUS_LENGTH
         message = self.trim_speech(message, limit)
         intent_result = intent.IntentResponse(self.hass.config.language)
         speech_type = getattr(intent, 'IntentResponseSpeech', None)
