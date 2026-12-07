@@ -1,5 +1,14 @@
 # 变更记录
 
+## 2026-12-07 11:45 2026.12.7.5：实体状态全部中文化 + 可控实体也能问状态
+- 原因：用户问「所有状态支持中文翻译了吗」，实际只有 `on/off/unavailable/unknown` 和天气状态是中文，`locked/open/heat_cool/docked/armed_away/not_home` 等全按英文原值念出来；同时「前门锁着吗」「客厅灯还开着吗」这类对可控实体的状态询问被只读域过滤掉，落到闲聊。
+- 改动：
+  - 新增 `state_text.py`：`WEATHER_STATE`（15 键，从主文件迁入）、通用 `STATE_TEXT`、按域 `DOMAIN_STATE_TEXT`（light/switch/input_boolean/fan/humidifier/siren/remote/plug/lock/cover/valve/media_player/climate/water_heater/vacuum/lawn_mower/alarm_control_panel/timer/automation/script/scene/person/device_tracker/sun/update/camera/calendar/schedule/button/weather）、`BINARY_DEVICE_CLASS`（door/window/lock/motion/occupancy/presence/moisture/smoke/CO/gas/safety/tamper/vibration/sound/battery/battery_charging/plug/power/problem/connectivity/running/update/heat/cold/light/doorbell）；`text_for(domain, value, device_class)` 优先级 device_class → 域表 → 通用表 → 原值，`state_text(state)`、`item_text(item)`。
+  - 接入点：域名列表播报（原模板渲染改 python 循环，`；` 连接）、多实体列表播报（并用 `weather_day_label` 替掉「index 0 = 明天」的硬编码）、`query_match`、`device_match` 实体字典新增 `state_text`；`conversation.py` 的 `extra_data` 增加 `state_text` 字段（前端可选用，`state` 原值保留）。
+  - `query_match(text, intent=None)`：不再限定只读域，而是「只要没有真的控制动作就允许查询」——有动作时仅在出现 `吗/没/状态/怎么样/咋样/什么/几` 这类问句标记时才按查询处理，避免「灯开着吗」里的「开着」被当成 turn_on；`intent_parser.QUERY_WORDS` 补 `锁着吗/锁了吗/开着吗/关着吗/亮着吗/在充电吗/有更新吗/报警没/在吗/运行吗`。
+- 验证：`python -m py_compile`（state_text/conversation_assistant/conversation/intent_parser）通过；`state_test.py` 34 条状态翻译用例全过（灯/开关/锁/窗帘/空调/热水器/扫地机/割草机/警报/播放器/人/太阳/更新/自动化/警报器/定时器/天气/门磁/人体/水浸/电池/数值/离线/未知）；`ca_test2.py` 28 条控制与查询用例全过，新增「前门锁着吗→前门已上锁」「客厅灯还开着吗→客厅灯关着」「插座开着吗→插座关着」「扫地机在充电吗→扫地机在充电座」，且「电视音量调到30」仍走控制不下发查询。
+- 备份：改动前 `beb9c68`（2026.12.7.4）。
+
 ## 2026-12-07 17:25 2026.12.7.4：天气意图扩到一周/区间/分时/生活建议
 - 原因：用户要「查一周的天气这种，把能想到的都写上」，原来的天气意图只念当前 + 明后天两天，覆盖不了区间、分时、指标和生活建议。
 - 改动：

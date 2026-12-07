@@ -12,6 +12,7 @@ from .haier import async_haier_robot
 from .intent_parser import is_query, parse
 from .normalizer import normalize
 from .semantic import Semantic
+from .state_text import WEATHER_STATE, state_text, text_for
 
 try:
     from homeassistant.util import dt as dt_util
@@ -47,24 +48,7 @@ COMPLAINT_WORDS = (
     '太冷', '好冷', '有点冷', '太热', '好热', '有点热',
 )
 
-# 天气状态翻译
-WEATHER_STATE = {
-    'clear-night': '晴朗的夜晚',
-    'cloudy': '多云',
-    'exceptional': '异常',
-    'fog': '雾',
-    'hail': '冰雹',
-    'lightning': '打雷闪电',
-    'lightning-rainy': '雷阵雨',
-    'partlycloudy': '局部多云',
-    'pouring': '倾盆大雨',
-    'rainy': '雨',
-    'snowy': '雪',
-    'snowy-rainy': '雨夹雪',
-    'sunny': '晴',
-    'windy': '有风',
-    'windy-variant': '很大风'
-}
+# 天气状态中文说法统一放在 state_text 模块里
 
 # 灯光颜色映射
 LIGHT_COLORS = {
@@ -561,12 +545,18 @@ class ConversationAssistant():
                     'entities': list(map(lambda state: {
                         'id': state.entity_id,
                         'name': state.attributes.get('friendly_name'),
-                        'state': state.state
+                        'state': state.state,
+                        'state_text': state_text(state)
                       }, entities))
                 }
-                return self.intent_result(await self.template(
-                    '{% for state in states.' + result[1] + ''' -%}【{{ state.name }} - {{ state.state }}】
-{% endfor %} '''), extra_data)
+                lines = []
+                for state in entities:
+                    label = state.attributes.get('friendly_name') or state.entity_id
+                    unit = state.attributes.get('unit_of_measurement') or ''
+                    value = state_text(state)
+                    lines.append(f'{label}：{value}{unit}'.strip())
+                message = '；'.join(lines) if lines else '没有找到相关设备'
+                return self.intent_result(message, extra_data)
 
         # 精确匹配
         result = await self.semantic.find_entity_name(text)
@@ -624,7 +614,8 @@ class ConversationAssistant():
                     entities.append({
                         'id': entity_id,
                         'name': entity_name,
-                        'state': entity_state
+                        'state': entity_state,
+                        'state_text': text_for(domain, entity_state)
                     })
 
                     if domain == 'weather' and entity_state != 'unavailable':
@@ -643,14 +634,14 @@ class ConversationAssistant():
                         result_message.append(message)
 
                         forecast = await self.async_forecast(entity_id, attributes)
+                        today = weather_today()
                         for index, item in enumerate(forecast):
-                            date = item.get('datetime', '')
-                            if index == 0:
-                                date = '明天'
-                            elif index == 1:
-                                date = '后天'
+                            moment = weather_moment(item.get('datetime'))
+                            if moment is not None:
+                                date = weather_day_label(moment, today)
                             else:
-                                date = date[:10]
+                                date = '明天' if index == 0 else (
+                                    '后天' if index == 1 else item.get('datetime', '')[:10])
 
                             condition = item.get('condition')
                             temperature = item.get('temperature')
@@ -683,7 +674,7 @@ class ConversationAssistant():
                     else:
                         unit = item.get('unit') or ''
                         result_message.append(
-                            f'{entity_name}：{entity_state} {unit}'.strip())
+                            f'{entity_name}：{text_for(domain, entity_state)}{unit}'.strip())
 
                 return self.intent_result('\r\n'.join(result_message), {'entities': entities})
 
@@ -703,7 +694,7 @@ class ConversationAssistant():
             return self.intent_result(result, None, MAX_WEATHER_SPEECH_LENGTH)
 
         # 只读查询
-        result = await self.query_match(text)
+        result = await self.query_match(text, intent)
         if result is not None:
             return self.intent_result(result)
 
@@ -856,7 +847,8 @@ class ConversationAssistant():
             entities.append({
                 'id': state.entity_id,
                 'name': name,
-                'state': state.state
+                'state': state.state,
+                'state_text': state_text(state)
             })
 
         if danger:
@@ -1092,17 +1084,23 @@ class ConversationAssistant():
         return '，'.join(parts)
 
 
-    async def query_match(self, text):
+    async def query_match(self, text, intent=None):
         ''' 只读查询：绝不发服务 '''
         if not is_query(text):
             return None
+        # 有动作时只有在明显是问句（吗/没/状态/怎么样）才当查询，
+        # 「灯开着吗」里的「开着」会被当成 on，这里要放过
+        if intent is not None and intent.action is not None:
+            asking = any(word in text for word in
+                         ('吗', '没', '状态', '怎么样', '咋样', '什么', '几'))
+            if not asking:
+                return None
         states = []
         for entity in self.semantic.entities:
             state = self.hass.states.get(entity.get('entity_id'))
             if state is None:
                 continue
-            if state.entity_id.split('.')[0] in READONLY_DOMAINS:
-                states.append(state)
+            states.append(state)
         if not states:
             return None
 
@@ -1110,13 +1108,7 @@ class ConversationAssistant():
         for state in states[:5]:
             name = state.attributes.get('friendly_name') or state.entity_id
             unit = state.attributes.get('unit_of_measurement') or ''
-            value = state.state
-            if value == 'on':
-                value = '开着'
-            elif value == 'off':
-                value = '关着'
-            elif value in ('unavailable', 'unknown'):
-                value = '离线或未知'
+            value = state_text(state)
             parts.append(f'{name}{value}{unit}'.replace(' ', ''))
         return '，'.join(parts)
 

@@ -12,6 +12,7 @@ from homeassistant.const import MATCH_ALL
 from .entity_assistant import EntityAssistant
 from .conversation_assistant import ConversationAssistant
 from .manifest import manifest
+from .state_text import state_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -181,7 +182,8 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
                 entities.append({
                     'id': entity_id,
                     'name': state.attributes.get('friendly_name') or entity_id,
-                    'state': state.state
+                    'state': state.state,
+                    'state_text': state_text(state)
                 })
             intent_response = conversation_assistant.intent_result(
                 message, {'entities': entities} if entities else None)
