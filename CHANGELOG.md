@@ -6,9 +6,10 @@
   - `conversation.py` `_async_stream_result()`：delta 改为首帧只发 `{"role": "assistant"}`，后续只发 `{"content": 分块}`（对齐 HA OpenAI 集成写法），一次回复只落一条消息。
   - `conversation.py` 新增 `_stream_error`，流式异常时记录 `类型: 信息`，并写进实体属性 `stream_error`，方便在 HA 里直接看是否还异常。
   - `haier.py`：超时 5→10 秒，失败重试 1 次（间隔 0.5 秒）；状态码非 200、业务码非 `00000`、网络异常分别记录，最终失败统一记 `海尔机器人最终失败: ...`。
-- 验证：`py_compile`（conversation / haier）通过；本机直连 `https://www.haigeek.com/skillcenter/skillPlate/skillTrial` 3 次均 200、耗时 0.5～0.65 秒、`retCode=00000`，说明服务端可用，失败点在 HA 主机侧网络/超时；用桩 ChatLog 按 HA 协议重放，确认新 delta 只产生一条助手消息且文本完整。
+- 验证：`py_compile`（conversation / haier）通过；本机直连 `https://www.haigeek.com/skillcenter/skillPlate/skillTrial` 3 次均 200、耗时 0.5～0.65 秒、`retCode=00000`；用桩 ChatLog 按 HA 协议重放，确认新 delta 只产生一条助手消息且文本完整。
+- 实机验证（2026-12-08 WSL 内独立 HA 2026.11.3 实例，端口 8124，未改生产配置）：`assist_pipeline/run` 跑「你好 / 打开客厅灯 / 今天天气怎么样」三轮，流式事件均为 `intent-progress{role:assistant}` 一帧 + 若干 `intent-progress{content:...}`，`intent-end` 的 speech 与分块拼接完全一致；实体属性 `stream_error` 为 `null`；四轮海尔调用日志全部 `retCode=00000`，无「请求失败」。
 - 备份：改动前 `d456581`（2026.12.7.11）。
-- 说明：仍未在用户真实 HA 实例上跑过；实机需要重载集成后看 `stream_error` 属性与 HA 日志再确认。
+- 说明：生产 HA（`~/.homeassistant`，组件仍是 2026.11.0）尚未更新到本版；生产日志里也搜不到「海尔机器人请求失败」，该报错不来自这条代码链路。
 
 ## 2026-12-07 13:58 2026.12.7.11：唯一候选不再反问、纠正优先、同设备播报合并、只读设备提示
 - 原因：7.10 遗留的 5 处体验问题——①`把门打开` 只有一个候选也要问一句「是前门吗？」；②同一设备既问状态又下命令，播报成「客厅灯关着；客厅灯亮度50%」，读着矛盾；③纯标点 `。` 走闲聊，不是「没接收到命令」；④`把温度打开` 跑去播天气；⑤「对，是卧室灯」只提示取消，不会顺手办。
