@@ -1,5 +1,11 @@
 # 变更记录
 
+## 2026-12-07 16:05 2026.12.7.2：回复改流式输出
+- 原因：用户要求「把返回改成流式的吧」。长回复（多设备状态、天气、闲聊）整段合成语音前要等全文，改成按句推送让 Assist 边收边播。
+- 改动：`conversation.py` 新增 `split_stream_chunks()`（按 `。！？；，、` 与 24 字切块，拼回必须与原文一致）、`_speech_parts()`/`_set_speech()` 抽公共取写播报、`_async_stream_result()` 用 `chat_log.async_add_delta_content_stream()` + `conversation.async_get_result_from_chat_log()` 走流式，并把 `extra_data`（被控实体）回写到结果上，前端仍能看到设备卡片；实体设 `_attr_supports_streaming = True`。流式不可用或抛异常时自动回退到原来的整段 `ConversationResult` 路径（`getattr` 探测，旧版 HA 不受影响）；流式成功时不再重复 `_add_chat_log`，避免聊天记录重复。
+- 验证：`python -m py_compile conversation.py` 通过；`stream_test.py` 桩测通过——切块拼接与原文一致、两段推送后 `async_get_result_from_chat_log` 文本一致、`extra_data` 保留、不支持流式时回退 `None`、空文本不进入流式。
+- 备份：改动前 `c989ad0`（2026.12.7.1）。
+
 ## 2026-12-07 15:20 2026.12.7.1：全实体语音控制 + 中文口语化
 - 原因：用户要求「适配 HA 所有实体」「尽量适配中文口语化」，并明确一次全做（A–F 全部域、不分期、查询全覆盖、安全域必须说确认、隐含意图也要）。
 - 改动：

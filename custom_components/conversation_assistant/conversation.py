@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 import logging
 
 from homeassistant.config_entries import ConfigEntry
@@ -12,6 +14,27 @@ from .conversation_assistant import ConversationAssistant
 from .manifest import manifest
 
 _LOGGER = logging.getLogger(__name__)
+
+# 流式播报：按标点把回复切成小块，边出边念
+STREAM_CHUNK_SIZE = 24
+STREAM_PUNCT = '。！？；\n，、'
+
+
+def split_stream_chunks(text, size=STREAM_CHUNK_SIZE):
+    ''' 切成小块，拼回去必须与原文完全一致 '''
+    chunks = []
+    buf = ''
+    for char in text:
+        buf += char
+        if char in STREAM_PUNCT and len(buf) >= size // 2:
+            chunks.append(buf)
+            buf = ''
+        elif len(buf) >= size:
+            chunks.append(buf)
+            buf = ''
+    if buf:
+        chunks.append(buf)
+    return chunks
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -44,6 +67,8 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
         self.entity_assistant = EntityAssistant(hass, entry.options)
         self._last_text = ''
         self._last_reply = ''
+        # 新版 HA 支持流式回复，旧版忽略该属性即可
+        self._attr_supports_streaming = True
 
     @property
     def supported_languages(self):
@@ -67,6 +92,48 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
             'last_text': self._last_text,
             'reply': self._last_reply,
         }
+
+    def _speech_parts(self, intent_response):
+        ''' 从意图结果里取出播报文本与实体数据 '''
+        plain = (getattr(intent_response, 'speech', None) or {}).get('plain') or {}
+        return plain.get('speech'), plain.get('extra_data')
+
+    def _set_speech(self, intent_response, reply, extra_data):
+        ''' 把整段文本与实体数据写回意图结果 '''
+        speech_type = getattr(intent, 'IntentResponseSpeech', None)
+        if speech_type is not None:
+            intent_response.async_set_speech(reply, speech_type.PLAIN, extra_data)
+        else:
+            intent_response.async_set_speech(reply, 'plain', extra_data)
+
+    async def _async_stream_result(self, user_input, chat_log, reply, extra_data):
+        ''' 流式输出：把回复按句推送，Assist 可以边收边播；不支持则返回 None '''
+        add_stream = getattr(chat_log, 'async_add_delta_content_stream', None)
+        build = getattr(conversation, 'async_get_result_from_chat_log', None)
+        if add_stream is None or build is None or not reply:
+            return None
+
+        async def _delta():
+            for chunk in split_stream_chunks(reply):
+                yield {'role': 'assistant', 'content': chunk}
+                await asyncio.sleep(0)
+
+        try:
+            async for _ in add_stream(self.entity_id, _delta()):
+                await asyncio.sleep(0)
+            result = build(user_input, chat_log)
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception:  # noqa: BLE001 - 流式失败不影响整段回复
+            _LOGGER.debug('流式输出失败，回退整段回复', exc_info=True)
+            return None
+
+        # 流式只带文本，这里补回实体数据，前端仍能看到被控制的设备
+        try:
+            self._set_speech(result.response, reply, extra_data)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug('流式结果回写实体数据失败', exc_info=True)
+        return result
 
     def _add_chat_log(self, chat_log, user_input, reply):
         """把回复写入聊天记录，供前端与自动化查看（失败不影响回复）"""
@@ -121,12 +188,16 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
         else:
             intent_response = await conversation_assistant.async_process(text)
 
-        speech = (intent_response.speech or {}).get('plain') or {}
-        reply = speech.get('speech')
+        reply, extra_data = self._speech_parts(intent_response)
         if reply is not None:
             self._last_reply = reply
             self._last_text = text
             self.async_write_ha_state()
+            # 流式成功时聊天记录由 chat_log 自己写入，失败再手动补
+            streamed = await self._async_stream_result(
+                user_input, chat_log, reply, extra_data)
+            if streamed is not None:
+                return streamed
             self._add_chat_log(chat_log, user_input, reply)
 
         return conversation.ConversationResult(

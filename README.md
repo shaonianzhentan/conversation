@@ -102,6 +102,8 @@ HACS 添加自定义仓库 `https://github.com/shaonianzhentan/conversation`，�
 
 内置有道词典 TTS，在 HA 语音助手设置中选择 `语音助手TTS` 即可使用。
 
+回复支持流式输出：按 `。！？；，、` 切成小块边推边播，长回复不用等整段合成完；HA 版本不支持时自动回退整段播报。
+
 ## 相关链接
 
 - [GitHub 仓库](https://github.com/shaonianzhentan/conversation)
