@@ -513,6 +513,9 @@ class ConversationAssistant():
         self._note = None
         self._expired = []
         self._expired_names = []
+        # 唯一候选直接执行、改口纠正沿用动作
+        self._clarify_auto = None
+        self._carry = None
         # 每个会话独立上下文（按 conversation_id 区分），最多保留 32 个
         self._contexts = {}
         self._contexts_limit = 32
@@ -593,8 +596,41 @@ class ConversationAssistant():
             if pendings:
                 self._pending = self._merge_pending(pendings)
             if parts:
-                return self.intent_result('；'.join(parts), extra)
+                return self.intent_result('；'.join(self._merge_parts(parts)), extra)
         return await self._async_process(text)
+
+    # 设备名结尾的常见字，用来把「客厅灯关着」拆成 名字 + 状态
+    DEVICE_TAIL = ('灯', '门', '窗', '锁', '空调', '电视', '风扇', '插座', '加湿器',
+                   '扫地机', '音响', '音箱', '幕布', '热水器', '净化器', '窗帘', '摄像头')
+
+    @classmethod
+    def _split_label(cls, part):
+        for tail in cls.DEVICE_TAIL:
+            index = part.find(tail)
+            if 0 <= index < len(part) - len(tail):
+                return part[:index + len(tail)], part[index + len(tail):]
+        return None, part
+
+    @classmethod
+    def _merge_parts(cls, parts):
+        ''' 同一设备既问状态又下命令时，去掉重复的设备名：
+        「客厅灯关着」+「客厅灯亮度50%」→「客厅灯关着，已调到50%」 '''
+        merged = []
+        seen = set()
+        for part in parts:
+            label, rest = cls._split_label(part)
+            if label and label in seen and rest:
+                value = re.match(r'^(亮度|音量|温度|湿度|位置)(\d+)(%|度)?$', rest)
+                if value:
+                    unit = '%' if value.group(1) in ('亮度', '音量', '位置') else '度'
+                    merged[-1] = f'{merged[-1]}，已调到{value.group(2)}{unit}'
+                else:
+                    merged[-1] = f'{merged[-1]}，{rest}'
+                continue
+            if label:
+                seen.add(label)
+            merged.append(part)
+        return merged
 
     @staticmethod
     def _merge_pending(pendings):
@@ -669,6 +705,8 @@ class ConversationAssistant():
             text = normalized.correction
         elif normalized.text:
             text = normalized.text
+        if text and not re.sub(r'[\s，,。.！!？?、~～…；;]+', '', text):
+            return self.intent_result('没有接收到控制命令')
         if not text:
             return self.intent_result('没有接收到控制命令')
 
@@ -701,6 +739,13 @@ class ConversationAssistant():
                 label = (self._pending or {}).get('label') or ''
                 label = label.replace('/', '、')
                 self._note = f'{label}的操作已取消' if label else '刚才那个操作已取消'
+                # 改口到同类设备（「客厅灯开一下」→「不对，是卧室灯」）沿用原动作
+                if normalized.correction:
+                    self._carry = {
+                        'action': (self._pending or {}).get('action'),
+                        'params': dict((self._pending or {}).get('params') or {}),
+                        'domains': set((self._pending or {}).get('domains') or ()),
+                    }
                 self._pending = None
             else:
                 return self._run_pending()
@@ -857,6 +902,17 @@ class ConversationAssistant():
         result = self.clarify_action(text, intent)
         if result is not None:
             return result
+        # 只有唯一候选：不用反问，直接按这个设备执行
+        if self._clarify_auto:
+            target, self._clarify_auto = self._clarify_auto, None
+            new_text = f'{target["name"]}{ACTION_WORD.get(intent.action, "")}'
+            new_intent = parse(new_text)
+            new_intent.action = intent.action
+            new_intent.params = dict(intent.params)
+            await self.semantic.update(new_text)
+            result = await self.device_match(new_text, new_intent, normalized)
+            if result is not None:
+                return result
 
         # 追问：「再亮一点」「关掉它」「声音大点」
         result = await self.follow_up_match(text, intent, normalized)
@@ -864,7 +920,7 @@ class ConversationAssistant():
             return self.intent_result(result)
 
         # 天气
-        result = await self.weather_match(text)
+        result = await self.weather_match(text, intent)
         if result is not None:
             return self.intent_result(result, None, MAX_WEATHER_SPEECH_LENGTH)
 
@@ -965,9 +1021,27 @@ class ConversationAssistant():
                 state = self.hass.states.get(matched[0]['id'])
                 if state is not None:
                     states = [state]
+            elif not matched and len(self._last_entities) == 1 and any(
+                    params.get(name) is not None for name in (
+                        'brightness', 'volume', 'temperature', 'position',
+                        'color_temp', 'number', 'value')):
+                # 「客厅灯开着吗，亮度调到30%」：只给了数值，落到上一句那台设备
+                state = self.hass.states.get(self._last_entities[0]['id'])
+                if state is not None:
+                    states = [state]
 
         if not states:
             return None
+
+        # 改口纠正：待确认被取消后，同类设备沿用原动作（「客厅灯开一下」→「不对，是卧室灯」）
+        if action is None and normalized is not None and normalized.correction:
+            carry = self._carry or {}
+            target_domains = {state.entity_id.split('.')[0] for state in states}
+            if carry.get('action') and target_domains \
+                    and target_domains <= set(carry.get('domains') or ()):
+                action = carry['action']
+                params = dict(carry.get('params') or {})
+        self._carry = None
 
         if action is None and params:
             step = normalized.step if normalized is not None else None
@@ -1006,11 +1080,15 @@ class ConversationAssistant():
         danger = []
         danger_names = []
         danger_speech = []
+        readonly_names = []
 
         for state in states:
             domain = state.entity_id.split('.')[0]
             caps = caps_of(domain)
             if caps is None or caps['readonly']:
+                # 只读实体被要求控制时说清楚，别落到闲聊
+                if (state.attributes.get('friendly_name') or '') in text:
+                    readonly_names.append(state.attributes.get('friendly_name'))
                 continue
             name = state.attributes.get('friendly_name') or state.entity_id
             mapped = map_action(domain, action, text, params)
@@ -1050,6 +1128,10 @@ class ConversationAssistant():
                 or [f'{label}已经准备就绪'],
                 'entities': entities,
                 'label': label,
+                # 记下动作和域，改口纠正时判断能不能沿用
+                'action': action,
+                'params': dict(params),
+                'domains': {call[0].split('.')[0] for call in danger},
             }
             prompt = f'要给{label}执行这个操作，说「确认」我再动'
             # 同一句里既有危险动作又有普通动作：先说已经做完的，再说要确认的
@@ -1065,6 +1147,9 @@ class ConversationAssistant():
         if not calls:
             if speech:
                 return self.intent_result('，'.join(speech))
+            if readonly_names:
+                return self.intent_result(
+                    f'{"、".join(readonly_names)}只能看状态，不能控制')
             return None
 
         for service, data in calls:
@@ -1114,15 +1199,26 @@ class ConversationAssistant():
         if not key:
             return None
         candidates = []
+        readonly_hits = []
         for state in self.hass.states.async_all():
             domain = state.entity_id.split('.')[0]
             caps = caps_of(domain)
-            if caps is None or caps['readonly']:
-                continue
             name = state.attributes.get('friendly_name') or ''
+            if caps is None or caps['readonly']:
+                # 只读实体（传感器、天气）被要求控制
+                if name and key in name:
+                    readonly_hits.append(name)
+                continue
             if key in name:
                 candidates.append({'id': state.entity_id, 'name': name})
         if not candidates:
+            if readonly_hits:
+                return self.intent_result(
+                    f'{"、".join(readonly_hits[:2])}只能看状态，不能控制')
+            return None
+        # 候选只有一个：不用反问，直接办（危险动作后面照样会要确认）
+        if len(candidates) == 1:
+            self._clarify_auto = candidates[0]
             return None
         all_candidates = candidates
         shown = candidates[:3]
@@ -1172,9 +1268,12 @@ class ConversationAssistant():
             new_intent.action = action
         return new_text, new_intent
 
-    async def weather_match(self, text):
+    async def weather_match(self, text, intent=None):
         ''' 天气查询：当前 / 一周 / 周末 / 明天 / 某天 / 几点 / 白天晚上 / 指标 / 穿衣带伞 '''
         if not any(word in text for word in WEATHER_WORDS):
+            return None
+        # 带控制动作的句子（「把温度打开」）不是天气查询
+        if intent is not None and intent.action is not None:
             return None
         # 句子里已经点名了别的设备（空调湿度、加湿器），交给设备路径
         if any(entity.get('domain') not in ('weather', None)
