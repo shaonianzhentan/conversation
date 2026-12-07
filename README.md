@@ -32,6 +32,28 @@ HACS 添加自定义仓库 `https://github.com/shaonianzhentan/conversation`，�
 - 激活 `场景名`
 - 追问：`再亮一点` / `再暗一点` / `关掉它` / `再大声点` / `再小声点`
 
+#### 已适配的实体域
+
+灯光 `light`、开关 `switch` / `input_boolean`、插座、风扇 `fan`、加湿器 `humidifier`、热水器 `water_heater`、播放器 `media_player`、空调 `climate`、窗帘 `cover`、阀门 `valve`、门锁 `lock`、警报面板 `alarm_control_panel`、扫地机 `vacuum`、割草机 `lawn_mower`、警笛 `siren`、遥控器 `remote`、自动化 `automation`、脚本 `script`、场景 `scene`、按钮 `button` / `input_button`、数值 `number` / `input_number`、计数器 `counter`、下拉 `select` / `input_select`、文本 `text` / `input_text`、计时器 `timer`、日期时间 `input_datetime` / `date` / `time` / `datetime`；只读查询覆盖 `sensor` / `binary_sensor` / `weather` / `person` / `device_tracker` / `zone` / `camera` / `update` / `image` / `event` / `air_quality` / `group` / `sun`。
+
+#### 口语化说法
+
+- 客套与语气词可省略：`帮我把客厅灯给我开一下啊`、`麻烦关下卧室的灯`
+- 中文数字：`空调二十六度`、`音量调到三十`
+- 程度词：`一点` / `一点点` / `多点` / `稍微多一点` / `亮一点` / `暗一点`
+- 绝对值：`一半` / `大半` / `三成` / `最亮` / `全开`
+- 否定与取消：`别关灯` / `不要开` / `算了` / `不用了`
+- 纠错：`不对，是卧室灯`（沿用上一句的动作）
+- 抱怨式：`客厅太暗了`（开该区域的灯）、`空调有点热`（降 1 度）
+
+#### 安全动作
+
+警笛开启、阀门打开、门锁开锁、警报撤防/触发属于危险动作，会先反问，必须再说 `确认` 才执行。
+
+#### 查询
+
+- `客厅温度多少`、`家里湿度是多少`、`门窗开着吗`、`有更新吗`（只读，不会下发服务）
+
 ### 天气
 
 - 直接说天气实体的名称（如 `家里的天气`），播报当前天气与明后两天预报（走 `weather.get_forecasts` 服务）

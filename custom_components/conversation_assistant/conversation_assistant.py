@@ -4,10 +4,25 @@ import re
 
 from homeassistant.helpers import intent, template
 
+from .device_control import _brightness_pct as brightness_pct
+from .device_control import build, expand_domain_targets
+from .domain_table import DOMAIN_ALIAS, DOMAIN_CAPS, caps_of, domain_by_alias
 from .haier import async_haier_robot
+from .intent_parser import is_query, parse
+from .normalizer import normalize
 from .semantic import Semantic
 
 _LOGGER = logging.getLogger(__name__)
+
+# 只读域：查询可以，绝不下发服务
+READONLY_DOMAINS = {name for name, caps in DOMAIN_CAPS.items() if caps['readonly']}
+# 隐含意图（「屋里太暗了」→ 开灯）默认开启，改 False 可整体关掉
+IMPLIED_INTENT = True
+# 抱怨式表达：不当成「调亮度/调温」，交给隐含意图
+COMPLAINT_WORDS = (
+    '太暗', '好暗', '有点暗', '太黑', '好黑', '有点黑',
+    '太冷', '好冷', '有点冷', '太热', '好热', '有点热',
+)
 
 # 天气状态翻译
 WEATHER_STATE = {
@@ -227,6 +242,74 @@ def common_area_word(areas):
     return None
 
 
+def alias_word(text):
+    ''' 句子里出现的域中文别名（「灯」「开关」「窗帘」），长词优先 '''
+    if not text:
+        return None
+    for word in sorted(DOMAIN_ALIAS, key=len, reverse=True):
+        if word in text:
+            return word
+    return None
+
+
+def map_action(domain, action, text, params):
+    ''' 把通用动作映射成某个域的说法 '''
+    if action is None:
+        return None
+    if domain in ('cover', 'valve'):
+        if action == 'on':
+            return 'open'
+        if action == 'off':
+            return 'close'
+    if domain in ('button', 'input_button') and action in ('on', 'off', 'press'):
+        return 'press'
+    if domain == 'scene' and action in ('on', 'off', 'activate'):
+        return 'activate'
+    if domain == 'script':
+        if action in ('on', 'run', 'activate'):
+            return 'run'
+        if action == 'off':
+            return 'off'
+    if domain == 'automation' and action == 'on' and '触发' in (text or ''):
+        return 'trigger'
+    if domain == 'lock':
+        if '锁上' in (text or '') or '上锁' in (text or ''):
+            return 'lock'
+        if action == 'on':
+            return 'unlock'
+        if action == 'off':
+            return 'lock'
+    if domain == 'alarm_control_panel':
+        if '在家' in (text or ''):
+            return 'arm_home'
+        if '离家' in (text or ''):
+            return 'arm_away'
+        if '夜间' in (text or ''):
+            return 'arm_night'
+        if '撤防' in (text or '') or action == 'off':
+            return 'disarm'
+        if action == 'on':
+            return 'arm_away'
+    if domain == 'vacuum' and action in ('on', 'start', 'play'):
+        return 'start'
+    if domain == 'lawn_mower' and action in ('on', 'start'):
+        return 'start'
+    if domain == 'timer':
+        if action in ('on', 'start', 'set'):
+            return 'start'
+        if action in ('off', 'stop'):
+            return 'cancel'
+    if domain in ('select', 'input_select') and action in ('on', 'off', 'toggle', 'set'):
+        return 'set'
+    if domain in ('text', 'input_text') and action in ('on', 'set'):
+        return 'set'
+    if domain in ('number', 'input_number') and action in ('on', 'set'):
+        return 'set'
+    if domain == 'counter' and action in ('on', 'set'):
+        return 'set'
+    return action
+
+
 class ConversationAssistant():
 
     def __init__(self, hass, entry):
@@ -236,6 +319,8 @@ class ConversationAssistant():
         self.hass = hass
         self.semantic = Semantic(hass)
         self._last_entities = []
+        self._last_action = None
+        self._pending = None
 
     # 记录本轮实际控制的实体，用于「再亮一点」「关掉它」这类追问
     def remember_entities(self, entities=None):
@@ -253,6 +338,28 @@ class ConversationAssistant():
 
     # Voice service processing
     async def async_process(self, text):
+        normalized = normalize(text)
+        if normalized.cancel:
+            self._pending = None
+            return self.intent_result('好，那就不动了')
+        if normalized.negated:
+            self._pending = None
+            return self.intent_result('好的，这次不动它')
+        if normalized.correction:
+            text = normalized.correction
+        elif normalized.text:
+            text = normalized.text
+        if not text:
+            return self.intent_result('没有接收到控制命令')
+
+        intent = parse(text, normalized)
+
+        # 有等待确认的动作时，只有「确认」才执行
+        if self._pending is not None:
+            if intent.confirm:
+                return self._run_pending()
+            self._pending = None
+
         # update cache data
         result = await self.semantic.update(text)
         if result is not None:
@@ -389,45 +496,23 @@ class ConversationAssistant():
 
                 return self.intent_result('\r\n'.join(result_message), {'entities': entities})
 
-        extra_data = None
-        entities = self.semantic.entities
-        # 命令中包含设备
-        if len(entities) > 0:
-            extra_data = {
-                'entities': self.semantic.extra_entities
-            }
-
-            # trigger / activate / light / media_player / climate
-            for matcher in (
-                self.trigger_match,
-                self.activate_match,
-                self.light_match,
-                self.media_player_match,
-                self.climate_match,
-            ):
-                result = await matcher(text)
-                if result is not None:
-                    self.remember_entities()
-                    return self.intent_result(result, extra_data)
-
-        # 批量指令：「打开所有灯」「关闭客厅全部开关」
-        result = await self.batch_match(text)
+        # 统一设备控制（实体 / 区域 / 批量 / 参数）
+        result = await self.device_match(text, intent, normalized)
         if result is not None:
-            self.remember_entities(result.get('entities'))
-            return self.intent_result(result.get('message'), {
-                'entities': result.get('entities')
-            })
+            return result
 
-        # 设备开关操作匹配
-        result = await self.turn_match(text)
+        # 追问：「再亮一点」「关掉它」「声音大点」
+        result = await self.follow_up_match(text, intent, normalized)
         if result is not None:
-            self.remember_entities(result.get('entities'))
-            return self.intent_result(result.get('message'), {
-                'entities': result.get('entities')
-            })
+            return self.intent_result(result)
 
-        # 追问：「再亮一点」「关掉它」
-        result = await self.follow_up_match(text)
+        # 只读查询
+        result = await self.query_match(text)
+        if result is not None:
+            return self.intent_result(result)
+
+        # 隐含意图：「屋里太暗了」「有点冷」
+        result = await self.implied_match(text)
         if result is not None:
             return self.intent_result(result)
 
@@ -455,437 +540,299 @@ class ConversationAssistant():
             forecast = attributes.get('forecast', []) or []
         return list(forecast)[:MAX_FORECAST_DAYS]
 
-    async def activate_match(self, text):
-        entities = self.semantic.entities
-        if len(entities) > 0:
-            result = []
-            for entity in entities:
-                domain = entity.get('domain')
-                if ['scene'].count(domain) > 0 and ('激活' in text or '启用' in text or '启动' in text):
-                    entity_name = entity['entity_name']
-                    self.call_service_entity(
-                        'scene.turn_on', entity['entity_id'])
-                    result.append(f'{domain_name(domain)}{entity_name}')
-            if len(result) > 0:
-                return f"正在激活{'、'.join(result)}"
+    # ---------------- 统一设备控制 ----------------
+    async def _collect_targets(self, text):
+        ''' 收集本轮要控制的实体：点名实体 + 区域（含多区域） '''
+        states = []
+        seen = set()
 
-    async def trigger_match(self, text):
-        entities = self.semantic.entities
-        if len(entities) > 0:
-            result = []
-            for entity in entities:
-                domain = entity.get('domain')
-                if ['automation', 'input_button', 'button', 'script', 'alarm_control_panel'].count(domain) > 0 and '触发' in text:
-                    service = ''
-                    if domain == 'automation':
-                        service = 'trigger'
-                    elif domain == 'script':
-                        service = 'turn_on'
-                    elif domain == 'alarm_control_panel':
-                        service = 'alarm_trigger'
-                    else:
-                        service = 'press'
+        def add(state):
+            if state is None or state.entity_id in seen:
+                return
+            seen.add(state.entity_id)
+            states.append(state)
 
-                    if service != '':
-                        entity_id = entity['entity_id']
-                        entity_name = entity['entity_name']
-                        self.call_service_entity(
-                            f'{domain}.{service}', entity_id)
-                        result.append(f'{domain_name(domain)}{entity_name}')
-            if len(result) > 0:
-                return f"正在触发{'、'.join(result)}"
+        for entity in self.semantic.entities:
+            add(self.hass.states.get(entity.get('entity_id')))
 
-    async def light_match(self, text):
-        entities = self.semantic.entities
-        if len(entities) > 0:
-            result = []
-            for entity in entities:
-                domain = entity.get('domain')
-                if domain == 'light':
-                    entity_id = entity.get('entity_id')
-                    entity_name = entity.get('entity_name')
-                    brightness = None
-                    if '最亮' in text:
-                        brightness = 100
-                    elif '最暗' in text:
-                        brightness = 1
-                    elif '亮度' in text:
-                        value = number_after(text, ('亮度',))
-                        if value is not None:
-                            brightness = max(1, min(100, value))
-                    else:
-                        # 「调到20%」这种不带「亮度」的写法
-                        match = PERCENT_RE.search(text)
-                        if match is not None:
-                            brightness = max(1, min(100, int(match.group(1))))
-
-                    # 颜色（最长颜色词优先）
-                    color_key = None
-                    findX = LIGHT_COLOR_RE.findall(text)
-                    if len(findX) > 0:
-                        color_key = findX[0]
-
-                    service_data = {'entity_id': entity_id}
-                    parts = []
-                    if brightness is not None:
-                        service_data['brightness_pct'] = brightness
-                        parts.append(f'亮度正在设为{brightness}%')
-                    if color_key is not None:
-                        service_data['color_name'] = LIGHT_COLORS[color_key]
-                        parts.append(f'颜色调整为{color_key}')
-
-                    if parts:
-                        self.call_service('light.turn_on', service_data)
-                        result.append(f'{entity_name}的' + '、'.join(parts))
-
-            if len(result) > 0:
-                return '、'.join(result)
-
-    async def media_player_match(self, text):
-        entities = self.semantic.entities
-        if len(entities) > 0:
-            result = []
-            for entity in entities:
-                domain = entity.get('domain')
-                if domain == 'media_player':
-                    entity_id = entity.get('entity_id')
-                    entity_name = entity.get('entity_name')
-                    # prev or next
-                    findX = TRACK_RE.findall(text)
-                    if len(findX) > 0:
-                        if findX[0][0] == '上':
-                            self.call_service_entity(
-                                'media_player.media_previous_track', entity_id)
-                        else:
-                            self.call_service_entity(
-                                'media_player.media_next_track', entity_id)
-                        return f'{entity_name}{findX[0][0]}一首'
-
-                    # 音量类指令先判断，避免「播放音乐声音大点」被「播放」提前 return
-                    if VOLUME_DOWN_RE.search(text):
-                        self.call_service_entity(
-                            'media_player.volume_down', entity_id)
-                        return f'{entity_name}音量减少'
-
-                    if VOLUME_UP_RE.search(text):
-                        self.call_service_entity(
-                            'media_player.volume_up', entity_id)
-                        return f'{entity_name}音量增加'
-
-                    if '声音' in text or '音量' in text:
-                        value = number_after(text, ('音量', '声音'))
-                        if value is not None:
-                            volume_level = max(0, min(100, value))
-                            self.call_service('media_player.volume_set', {
-                                'entity_id': entity_id,
-                                'volume_level': volume_level / 100.0
-                            })
-                            result.append(
-                                f'{entity_name}音量正在调整为{volume_level}%')
-                            continue
-
-                    # play or pause
-                    if '播放' in text:
-                        self.call_service_entity(
-                            'media_player.media_play', entity_id)
-                        return f'{entity_name}播放'
-                    if '暂停' in text:
-                        self.call_service_entity(
-                            'media_player.media_pause', entity_id)
-                        return f'{entity_name}暂停'
-            if len(result) > 0:
-                return '、'.join(result)
-
-    async def climate_match(self, text):
-        entities = self.semantic.entities
-        if len(entities) > 0:
-            result = []
-            for entity in entities:
-                domain = entity.get('domain')
-                if domain == 'climate':
-                    entity_id = entity.get('entity_id')
-                    entity_name = entity.get('entity_name')
-
-                    hvac_mode = ''
-                    if '自动模式' in text:
-                        hvac_mode = 'auto'
-                    if '制热模式' in text:
-                        hvac_mode = 'heat'
-                    if '制冷模式' in text:
-                        hvac_mode = 'cool'
-                    if '除湿模式' in text:
-                        hvac_mode = 'dry'
-                    if '仅送风模式' in text:
-                        hvac_mode = 'fan_only'
-
-                    if hvac_mode != '':
-                        self.call_service('climate.set_hvac_mode', {
-                            'entity_id': entity_id,
-                            'hvac_mode': hvac_mode
-                        })
-                        result.append(f'{entity_name}运行模式设为{hvac_mode}')
-                        continue
-
-                    # set temperature
-                    if '度' in text and ('设' in text or '调' in text):
-                        value = number_after(text, ('温度', '湿度', '调到', '设为'))
-                        if value is not None:
-                            # humidity
-                            if '湿度' in text:
-                                self.call_service('climate.set_humidity', {
-                                    'entity_id': entity_id,
-                                    'humidity': max(0, min(100, value))
-                                })
-                                return f'{entity_name}湿度调整为{value}%'
-                            # temperature
-                            self.call_service('climate.set_temperature', {
-                                'entity_id': entity_id,
-                                'temperature': value
-                            })
-                            result.append(f'{entity_name}温度调整为{value}摄氏度')
-                            continue
-            if len(result) > 0:
-                return '、'.join(result)
-
-    async def batch_match(self, text):
-        ''' 「打开所有灯」「关闭客厅全部开关」 '''
-        if not any(word in text for word in BATCH_WORDS):
-            return None
-        turn_on = any(word in text for word in ('打开', '开启', '开一下', '开下'))
-        turn_off = any(word in text for word in ('关闭', '关掉', '关上', '关一下', '关下'))
-        if not turn_on and not turn_off:
-            return None
-        off = turn_off and not turn_on
-
-        domains = {domain for keyword, domain in BATCH_KEYWORDS.items() if keyword in text}
         areas = await self.semantic.find_areas(text)
-        if not domains and not areas:
+        if areas:
+            word = common_area_word(areas) or alias_word(text) or ''
+            for area in areas:
+                for entity in await self.semantic.findAll_entity(area, word):
+                    add(self.hass.states.get(entity.get('id')))
+        return states
+
+    async def device_match(self, text, intent, normalized):
+        ''' 统一设备控制：实体/区域/批量 + 动作 + 参数 '''
+        if intent.query and not intent.confirm:
+            return None
+        # 「客厅太暗了」是抱怨，不是「调暗」，交给隐含意图
+        if any(word in text for word in COMPLAINT_WORDS):
             return None
 
-        allowed_ids = None
-        if areas:
-            allowed_ids = set()
-            for area in areas:
-                allowed_ids.update(
-                    entity['id']
-                    for entity in await self.semantic.findAll_entity(area, ''))
+        action = intent.action
+        params = dict(intent.params)
+        # 纠错句「不对，是卧室灯」：沿用上一句的动作
+        if action is None and normalized is not None and normalized.correction \
+                and self._last_action:
+            action = self._last_action
+        domains = domain_by_alias(text) or None
 
-        service = 'turn_off' if off else 'turn_on'
-        result = []
+        states = await self._collect_targets(text)
+
+        # 批量：「所有/全部/全屋」
+        if not states and any(word in text for word in BATCH_WORDS):
+            allowed = None
+            areas = await self.semantic.find_areas(text)
+            if areas:
+                allowed = set()
+                word = alias_word(text) or ''
+                for area in areas:
+                    for entity in await self.semantic.findAll_entity(area, word):
+                        allowed.add(entity.get('id'))
+            states = expand_domain_targets(
+                self.hass.states.async_all(), domains, allowed)
+
+        if not states:
+            return None
+
+        if action is None and params:
+            step = normalized.step if normalized is not None else None
+            direction = normalized.direction if normalized is not None else None
+            has_value = any(params.get(key) is not None for key in (
+                'value', 'number', 'temperature', 'humidity', 'brightness',
+                'volume', 'position', 'color_temp', 'option', 'text',
+                'duration', 'source', 'mode', 'repeat', 'shuffle'))
+            if step or direction:
+                if direction == 'up' or (direction is None and any(
+                        word in text for word in ('大', '高', '响', '亮', '强', '多'))):
+                    action = 'increase'
+                elif direction == 'down' or (direction is None and any(
+                        word in text for word in ('小', '低', '暗', '弱', '轻', '少'))):
+                    action = 'decrease'
+                else:
+                    action = 'set'
+            elif has_value:
+                action = 'set'
+        if action is None:
+            return None
+
+        states = list(states)
+        if domains:
+            filtered = [state for state in states
+                        if state.entity_id.split('.')[0] in domains
+                        or state.entity_id.split('.')[0] in ('script', 'scene')]
+            states = filtered or states
+
+        calls = []
+        speech = []
         entities = []
-        for state in self.hass.states.async_all():
-            domain = state.domain
-            if domains:
-                if domain not in domains:
-                    continue
-            elif domain not in CONTROLLABLE_DOMAINS:
-                continue
-            if allowed_ids is not None and state.entity_id not in allowed_ids:
-                continue
-            actual = service
-            if domain == 'cover':
-                actual = 'close_cover' if off else 'open_cover'
-            elif domain == 'lock':
-                actual = 'lock' if off else 'unlock'
-            elif domain == 'media_player' and off:
-                actual = 'media_stop'
-            if not self.hass.services.has_service(domain, actual):
+        danger = []
+        danger_names = []
+
+        for state in states:
+            domain = state.entity_id.split('.')[0]
+            caps = caps_of(domain)
+            if caps is None or caps['readonly']:
                 continue
             name = state.attributes.get('friendly_name') or state.entity_id
-            self.call_service_entity(f'{domain}.{actual}', state.entity_id)
+            mapped = map_action(domain, action, text, params)
+
+            # 窗帘/阀门带位置参数时按「设置位置」处理
+            if domain in ('cover', 'valve') and mapped in ('open', 'close') \
+                    and (params.get('position') is not None or params.get('value') is not None):
+                mapped = 'set'
+
+            built, say, error = build(domain, mapped, params, state, text, name)
+            if error:
+                speech.append(error)
+                continue
+            if not built:
+                continue
+            if mapped in caps['dangerous'] and not intent.confirm:
+                danger.extend(built)
+                danger_names.append(name)
+                continue
+            calls.extend(built)
+            if say:
+                speech.append(say)
             entities.append({
                 'id': state.entity_id,
                 'name': name,
                 'state': state.state
             })
-            result.append(
-                ('关闭' if off else '打开') + name)
 
-        if result:
-            return {
-                'message': '、'.join(result),
-                'entities': entities
+        if danger:
+            self._pending = {
+                'calls': danger,
+                'speech': [f'{"/".join(danger_names)}已经准备就绪'],
+                'entities': entities,
             }
+            return self.intent_result(
+                f'要给{"/".join(danger_names)}执行这个操作，说「确认」我再动')
 
-    async def turn_match(self, text):
-        result = []
-        turnOn_text = ''
-        turnOff_text = ''
-        matchTurnOn = self.semantic.parser_match(text, '打开|开启|开一下|开下')
-        matchTurnOff = self.semantic.parser_match(text, '关闭|关掉|关上|关一下|关下')
-        if matchTurnOn is not None and matchTurnOff is not None:
-            if matchTurnOn[0] != '':
-                turnOn_text = matchTurnOn[2]
-            if matchTurnOff[0] != '':
-                turnOff_text = matchTurnOff[2]
+        if not calls:
+            if speech:
+                return self.intent_result('，'.join(speech))
+            return None
 
-            if matchTurnOn[0] == '':
-                turnOn_text = matchTurnOn[2].split(matchTurnOff[1])[0]
-            if matchTurnOff[0] == '':
-                turnOff_text = matchTurnOff[2].split(matchTurnOn[1])[0]
-        elif matchTurnOn is not None:
-            if matchTurnOn[0] != '':
-                turnOn_text = matchTurnOn[0]
-            if matchTurnOn[2] != '':
-                turnOn_text = matchTurnOn[2]
-        elif matchTurnOff is not None:
-            if matchTurnOff[0] != '':
-                turnOff_text = matchTurnOff[0]
-            if matchTurnOff[2] != '':
-                turnOff_text = matchTurnOff[2]
+        for service, data in calls:
+            self.call_service(service, data)
+        self._last_action = action
+        self.remember_entities(entities)
+        return self.intent_result('、'.join(speech), {'entities': entities})
 
-        extra_entities = []
-        seen_on = set()
-        seen_off = set()
-        # single device
-        turnOn_entities = await self.semantic.find_entity_multiple(turnOn_text)
-        if len(turnOn_entities) > 0:
-            for entity in turnOn_entities:
-                domain = entity.get('domain')
-                entity_id = entity.get('id')
-                entity_name = entity.get('name')
-                entity_state = entity.get('state')
-                if entity_id in seen_on:
-                    continue
-                seen_on.add(entity_id)
-                extra_entities.append({
-                    'id': entity_id,
-                    'name': entity_name,
-                    'state': entity_state
+    def _run_pending(self):
+        ''' 执行待确认动作 '''
+        pending = self._pending or {}
+        self._pending = None
+        for service, data in pending.get('calls') or []:
+            self.call_service(service, data)
+        speech = '、'.join(pending.get('speech') or []) or '好的，已执行'
+        return self.intent_result(speech, {'entities': pending.get('entities') or []})
+
+    async def query_match(self, text):
+        ''' 只读查询：绝不发服务 '''
+        if not is_query(text):
+            return None
+        states = []
+        for entity in self.semantic.entities:
+            state = self.hass.states.get(entity.get('entity_id'))
+            if state is None:
+                continue
+            if state.entity_id.split('.')[0] in READONLY_DOMAINS:
+                states.append(state)
+        if not states:
+            return None
+
+        parts = []
+        for state in states[:5]:
+            name = state.attributes.get('friendly_name') or state.entity_id
+            unit = state.attributes.get('unit_of_measurement') or ''
+            value = state.state
+            if value == 'on':
+                value = '开着'
+            elif value == 'off':
+                value = '关着'
+            elif value in ('unavailable', 'unknown'):
+                value = '离线或未知'
+            parts.append(f'{name}{value}{unit}'.replace(' ', ''))
+        return '，'.join(parts)
+
+    async def implied_match(self, text):
+        ''' 隐含意图：「屋里太暗了」→ 开这个区域的灯 '''
+        if not IMPLIED_INTENT:
+            return None
+        if '暗' not in text and '黑' not in text and '冷' not in text and '热' not in text:
+            return None
+        areas = await self.semantic.find_areas(text)
+        entities = await self.semantic.findAll_entity(areas[0], '') if areas else []
+        area_name = areas[0].get('area_name') or '' if areas else ''
+
+        # 没说区域时，只在「设备唯一」的情况下兜底，避免全屋误开
+        if not areas:
+            word = alias_word(text)
+            if word and word in ('空调', '暖气', '热水器'):
+                unique = [state for state in self.hass.states.async_all()
+                          if state.entity_id.split('.')[0] in ('climate', 'water_heater')
+                          and word in (state.attributes.get('friendly_name') or '')]
+                if len(unique) == 1:
+                    entities = [{'id': unique[0].entity_id,
+                                 'domain': unique[0].entity_id.split('.')[0]}]
+            elif word and word in ('灯', '照明'):
+                unique = [state for state in self.hass.states.async_all()
+                          if state.entity_id.startswith('light.')
+                          and word in (state.attributes.get('friendly_name') or '')]
+                if len(unique) == 1:
+                    entities = [{'id': unique[0].entity_id, 'domain': 'light'}]
+            if not entities:
+                return None
+
+        if '暗' in text or '黑' in text:
+            lights = [item for item in entities if item.get('domain') == 'light']
+            if lights:
+                for item in lights:
+                    self.call_service_entity('light.turn_on', item['id'])
+                return f'给你把{area_name}的灯打开了'
+
+        if '冷' in text or '热' in text:
+            climates = [item for item in entities if item.get('domain') == 'climate']
+            if climates:
+                state = self.hass.states.get(climates[0]['id'])
+                if state is None:
+                    return None
+                name = state.attributes.get('friendly_name') or climates[0]['id']
+                current = state.attributes.get('current_temperature')
+                target = state.attributes.get('temperature')
+                base = target if target is not None else current
+                if base is None:
+                    return None
+                value = float(base) + (1 if '冷' in text else -1)
+                value = max(16, min(30, value))
+                self.call_service('climate.set_temperature', {
+                    'entity_id': state.entity_id,
+                    'temperature': value,
                 })
-                service = 'turn_on'
-                if domain == 'cover':
-                    service = 'open_cover'
-                elif domain == 'lock':
-                    service = 'unlock'
-                if self.hass.services.has_service(domain, service):
-                    self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'打开{entity_name}')
+                return f'{name}调到{value}度'
+        return None
 
-        turnOff_entities = await self.semantic.find_entity_multiple(turnOff_text)
-        if len(turnOff_entities) > 0:
-            for entity in turnOff_entities:
-                domain = entity.get('domain')
-                entity_id = entity.get('id')
-                entity_name = entity.get('name')
-                entity_state = entity.get('state')
-                if entity_id in seen_off:
-                    continue
-                seen_off.add(entity_id)
-                extra_entities.append({
-                    'id': entity_id,
-                    'name': entity_name,
-                    'state': entity_state
-                })
-                service = 'turn_off'
-                if domain == 'cover':
-                    service = 'close_cover'
-                elif domain == 'lock':
-                    service = 'lock'
-                if self.hass.services.has_service(domain, service):
-                    self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'关闭{entity_name}')
-
-        # in area（支持「客厅和卧室的灯」这种多区域）
-        areas = await self.semantic.find_areas(turnOn_text)
-        common_word = common_area_word(areas)
-        for area in areas:
-            entities = await self.semantic.findAll_entity(area, common_word)
-            for entity in entities:
-                domain = entity.get('domain')
-                entity_id = entity.get('id')
-                entity_name = entity.get('name')
-                entity_state = entity.get('state')
-                if entity_id in seen_on:
-                    continue
-                seen_on.add(entity_id)
-                extra_entities.append({
-                    'id': entity_id,
-                    'name': entity_name,
-                    'state': entity_state
-                })
-                service = 'turn_on'
-                if domain == 'cover':
-                    service = 'open_cover'
-                elif domain == 'lock':
-                    service = 'unlock'
-                if self.hass.services.has_service(domain, service):
-                    self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'打开{entity_name}')
-
-        areas = await self.semantic.find_areas(turnOff_text)
-        common_word = common_area_word(areas)
-        for area in areas:
-            entities = await self.semantic.findAll_entity(area, common_word)
-            for entity in entities:
-                domain = entity.get('domain')
-                entity_id = entity.get('id')
-                entity_name = entity.get('name')
-                entity_state = entity.get('state')
-                if entity_id in seen_off:
-                    continue
-                seen_off.add(entity_id)
-                extra_entities.append({
-                    'id': entity_id,
-                    'name': entity_name,
-                    'state': entity_state
-                })
-                service = 'turn_off'
-                if domain == 'cover':
-                    service = 'close_cover'
-                elif domain == 'lock':
-                    service = 'lock'
-                if self.hass.services.has_service(domain, service):
-                    self.call_service_entity(f'{domain}.{service}', entity_id)
-                    result.append(f'关闭{entity_name}')
-
-        if len(result) > 0:
-            return {
-                'message': '、'.join(result),
-                'entities': extra_entities
-            }
-
-    async def follow_up_match(self, text):
-        ''' 「再亮一点」「关掉它」这类省略设备的追问 '''
+    async def follow_up_match(self, text, intent=None, normalized=None):
+        ''' 省略设备的追问：「再亮一点」「关掉它」「声音大点」 '''
         if not self._last_entities:
             return None
 
-        if text in FOLLOW_UP_LIGHT_UP or text in FOLLOW_UP_LIGHT_DOWN:
-            step = 10 if text in FOLLOW_UP_LIGHT_UP else -10
+        action = intent.action if intent is not None else None
+        step = normalized.step if normalized is not None and normalized.step else 10
+
+        if action in ('increase', 'decrease'):
+            up = action == 'increase'
             result = []
             for item in self._last_entities:
-                if item['domain'] != 'light':
-                    continue
                 state = self.hass.states.get(item['id'])
                 if state is None:
                     continue
-                brightness = state.attributes.get('brightness')
-                current = 100 if brightness is None else round(brightness * 100 / 255)
-                value = max(1, min(100, current + step))
-                self.call_service('light.turn_on', {
-                    'entity_id': item['id'],
-                    'brightness_pct': value,
-                })
-                result.append(f'{item["name"]}亮度调整为{value}%')
+                domain = item['domain']
+                if domain == 'light':
+                    current = brightness_pct(state)
+                    if current <= 0:
+                        # 灯是关的，「再亮一点」直接给中等亮度
+                        value = 50
+                    else:
+                        value = max(1, min(100, current + (step if up else -step)))
+                    self.call_service('light.turn_on', {
+                        'entity_id': item['id'],
+                        'brightness_pct': value,
+                    })
+                    result.append(f'{item["name"]}亮度{value}%')
+                elif domain == 'media_player':
+                    service = 'volume_up' if up else 'volume_down'
+                    if self.hass.services.has_service('media_player', service):
+                        self.call_service_entity(f'media_player.{service}', item['id'])
+                        result.append(f'{item["name"]}音量{"增大" if up else "减小"}')
+                elif domain == 'climate':
+                    current = state.attributes.get('temperature')
+                    if current is None:
+                        continue
+                    value = max(16, min(30, float(current) + (1 if up else -1)))
+                    self.call_service('climate.set_temperature', {
+                        'entity_id': item['id'],
+                        'temperature': value,
+                    })
+                    result.append(f'{item["name"]}调到{value}度')
+                elif domain == 'cover':
+                    current = state.attributes.get('current_position') or 0
+                    value = max(0, min(100, int(current) + (step if up else -step)))
+                    self.call_service('cover.set_cover_position', {
+                        'entity_id': item['id'],
+                        'position': value,
+                    })
+                    result.append(f'{item["name"]}开到{value}%')
             if result:
                 return '、'.join(result)
+            return None
 
-        if text in FOLLOW_UP_VOLUME_UP or text in FOLLOW_UP_VOLUME_DOWN:
-            service = 'volume_up' if text in FOLLOW_UP_VOLUME_UP else 'volume_down'
-            text_name = '增大' if text in FOLLOW_UP_VOLUME_UP else '减小'
-            result = []
-            for item in self._last_entities:
-                if item['domain'] != 'media_player':
-                    continue
-                if not self.hass.services.has_service('media_player', service):
-                    continue
-                self.call_service_entity(
-                    f'media_player.{service}', item['id'])
-                result.append(f'{item["name"]}音量{text_name}')
-            if result:
-                return '、'.join(result)
-
-        if text in FOLLOW_UP_OFF:
+        if action in ('off', 'stop'):
             result = []
             for item in self._last_entities:
                 domain = item['domain']
@@ -904,8 +851,24 @@ class ConversationAssistant():
                 result.append(f'关闭{item["name"]}')
             if result:
                 return '、'.join(result)
+            return None
 
-    # Remove the front and back punctuation marks
+        if action in ('on', 'open') and len(text) <= 6:
+            result = []
+            for item in self._last_entities:
+                domain = item['domain']
+                service = 'turn_on'
+                if domain == 'cover':
+                    service = 'open_cover'
+                elif domain == 'lock':
+                    service = 'unlock'
+                if not self.hass.services.has_service(domain, service):
+                    continue
+                self.call_service_entity(f'{domain}.{service}', item['id'])
+                result.append(f'打开{item["name"]}')
+            if result:
+                return '、'.join(result)
+
     def trim_char(self, text):
         return text.strip(' 。，、＇：∶；?‘’“”〝〞ˆˇ﹕︰﹔﹖﹑·¨….¸;！´？！～—ˉ｜‖＂〃｀@﹫¡¿﹏﹋﹌︴々﹟#﹩$﹠&﹪%*﹡﹢﹦﹤‐￣¯―﹨ˆ˜﹍﹎+=<­­＿_-\ˇ~﹉﹊（）〈〉‹›﹛﹜『』〖〗［］《》〔〕{}「」【】︵︷︿︹︽_﹁﹃︻︶︸﹀︺︾ˉ﹂﹄︼')
 

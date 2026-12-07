@@ -1,5 +1,17 @@
 # 变更记录
 
+## 2026-12-07 15:20 2026.12.7.1：全实体语音控制 + 中文口语化
+- 原因：用户要求「适配 HA 所有实体」「尽量适配中文口语化」，并明确一次全做（A–F 全部域、不分期、查询全覆盖、安全域必须说确认、隐含意图也要）。
+- 改动：
+  - 新增 `normalizer.py`：口语归一化 11 步——ASR 同音纠正（小艾/光闭/客庭/空条等 17 条）、纠错句（不是X是Y / 不对 / 错了）、取消词、客套前缀、填充词、口吃折叠、程度词→步长并记方向、绝对值（一半/三成/最亮…）、中文数字转阿拉伯（仅在 度/%/分/秒/小时/档 位置）、否定词、句尾语气词。
+  - 新增 `intent_parser.py`：约 60 个动作词（按词长倒序）归一到 on/off/toggle/set/increase/decrease/press/trigger/run/activate/start/pause/dock/locate/prev/next/mute/play/stop，另含查询词、确认词、模式词、风速、色温、时长、音源。
+  - 新增 `domain_table.py`：45 个域的 `DOMAIN_CAPS`（services / params / dangerous / readonly）、中文别名表（灯/开关/插座/窗帘/风扇/空调/加湿器/热水器/播放器/扫地机/割草机/警笛/遥控器/自动化/脚本/场景/按钮/阀门/门锁/警报/计时器/计数器）。
+  - 新增 `device_control.py`：统一执行层，按域生成服务调用 + 中文播报；`supported_features` 位校验（窗帘位置、空调温度/风速/摆风、播放器音量、热水器）；`expand_domain_targets()` 做批量筛选；颜色复用 `LIGHT_COLORS`。
+  - `conversation_assistant.py`：`async_process` 改为 normalize → 取消/否定/纠错 → 待确认拦截 → semantic → 统一 `device_match`（实体/区域/多区域/批量/参数）→ `follow_up_match` → `query_match` → `implied_match` → 闲聊；新增 `map_action`（开/关按域改写：窗帘 open、场景 activate、门锁 unlock、警报 arm_*、扫地机 start）；新增危险动作二次确认（`siren.turn_on`、`valve.open`、`lock.unlock`、`alarm_control_panel.disarm/trigger`，说「确认」才执行）；删除 `activate_match`/`trigger_match`/`light_match`/`media_player_match`/`climate_match`/`batch_match`/`turn_match` 七个旧 matcher 与旧 `follow_up_match`；`follow_up_match` 支持相对调节作用于上一轮设备（灯亮度、音量、空调温度、窗帘位置）与「关掉它」「打开它」；`query_match` 只读查询（sensor/binary_sensor/weather/person/device_tracker/camera/update/image 等）绝不下发服务；`implied_match` 支持「客厅太暗了」开该区域灯、「有点冷/热」调该区域空调，无区域时仅在设备唯一时兜底；纠错句沿用上一句动作；灯原本是关的时「亮一点」直接给 50% 而不是 10%。
+  - `manifest.json`：2026.12.6.4 → 2026.12.7.1；README 补全实体域与口语指令。
+- 验证：`python -m py_compile conversation_assistant.py normalizer.py intent_parser.py domain_table.py device_control.py` 通过；`ca_test2.py` 桩测 20 条直通用例 + 8 条全流程用例全部符合预期（开灯、亮一点 50%、亮度 50%、蓝色、暖光、关闭所有灯 3 次调用、客厅+卧室多区域、音量 30、声音小点、窗帘一半、空调 26 度、制冷模式、扫地机回充、前门开→说确认才 `lock.unlock`、温度查询、插座关闭、别关灯不执行、客厅太暗→开灯、空调有点热→降温、闲聊兜底、关掉它、不对是卧室灯、算了取消）。
+- 备份：改动前 `f1cbe46`（2026.12.6.4）。按用户要求本轮只本地提交，不推送远端。
+
 ## 2026-12-07 10:58 2026.12.6.4：移除微信定位
 - 原因：用户明确「不要微信定位了」，该功能依赖微信发来的坐标文本，实际很少使用，还带模板与 zone 依赖。
 - 改动：删除 `conversation_assistant.py` 的 `wechat_match()` 方法、`async_process()` 中的调用分支、`WECHAT_RE` 常量；README 无相关条目，无需改。
