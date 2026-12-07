@@ -579,22 +579,45 @@ class ConversationAssistant():
         if clauses:
             parts = []
             extra = None
+            pendings = []
             for clause in clauses:
                 response = await self._async_process(clause)
                 say = self._speech_of(response)
                 if say:
                     parts.append(say)
                 extra = extra or self._extra_of(response)
+                # 各段产生的待确认动作要合并，不能被下一段顶掉
+                if self._pending:
+                    pendings.append(self._pending)
+                    self._pending = None
+            if pendings:
+                self._pending = self._merge_pending(pendings)
             if parts:
                 return self.intent_result('；'.join(parts), extra)
         return await self._async_process(text)
+
+    @staticmethod
+    def _merge_pending(pendings):
+        ''' 多段拆句各自产生的待确认动作合并成一条 '''
+        merged = {'calls': [], 'speech': [], 'entities': [], 'labels': []}
+        seen = set()
+        for pending in pendings:
+            merged['calls'] += pending.get('calls') or []
+            merged['speech'] += pending.get('speech') or []
+            merged['entities'] += pending.get('entities') or []
+            for label in (pending.get('label') or '').split('/'):
+                if label and label not in seen:
+                    seen.add(label)
+                    merged['labels'].append(label)
+        merged['label'] = '/'.join(merged.pop('labels'))
+        return merged
 
     def _split_clauses(self, text):
         parts = [part.strip() for part in re.split(r'[，,。；;！!]', text)
                  if len(part.strip()) >= 2]
         parts = [part for part in parts
                  if part not in ('在吗', '在不在', '你好', '嗨', '嗯', '那个')]
-        if not (2 <= len(parts) <= 3):
+        if not (2 <= len(parts) <= 4):
             return None
         if not any(is_query(part) for part in parts):
             return None
@@ -653,6 +676,10 @@ class ConversationAssistant():
 
         # 上一轮反问「是哪个设备」：这轮点名了就接着办
         if self._clarify is not None:
+            cands = self._clarify.get('candidates') or []
+            if len(cands) > 1 and self._is_strict_confirm(text):
+                names = '、'.join(item['name'] for item in cands)
+                return self.intent_result(f'还得说一下是哪个，是{names}吗？')
             resolved = self._resolve_clarify(text, intent)
             if resolved is not None:
                 text, intent = resolved
@@ -672,6 +699,7 @@ class ConversationAssistant():
         if self._pending is not None:
             if normalized.correction or not self._is_strict_confirm(text):
                 label = (self._pending or {}).get('label') or ''
+                label = label.replace('/', '、')
                 self._note = f'{label}的操作已取消' if label else '刚才那个操作已取消'
                 self._pending = None
             else:
@@ -964,8 +992,11 @@ class ConversationAssistant():
 
         states = list(states)
         if domains:
+            # 句子里点名的实体不受域过滤影响，否则「把前门打开，把客厅灯打开」会丢掉锁
+            named = {entity.get('entity_id') for entity in self.semantic.entities}
             filtered = [state for state in states
-                        if state.entity_id.split('.')[0] in domains
+                        if state.entity_id in named
+                        or state.entity_id.split('.')[0] in domains
                         or state.entity_id.split('.')[0] in ('script', 'scene')]
             states = filtered or states
 
@@ -1020,8 +1051,16 @@ class ConversationAssistant():
                 'entities': entities,
                 'label': label,
             }
-            return self.intent_result(
-                f'要给{label}执行这个操作，说「确认」我再动')
+            prompt = f'要给{label}执行这个操作，说「确认」我再动'
+            # 同一句里既有危险动作又有普通动作：先说已经做完的，再说要确认的
+            if calls and speech:
+                for service, data in calls:
+                    self.call_service(service, data)
+                self._last_action = action
+                self.remember_entities(entities)
+                return self.intent_result(
+                    f'{"、".join(speech)}；{prompt}', {'entities': entities})
+            return self.intent_result(prompt)
 
         if not calls:
             if speech:
