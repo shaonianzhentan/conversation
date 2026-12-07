@@ -37,6 +37,14 @@ def split_stream_chunks(text, size=STREAM_CHUNK_SIZE):
         chunks.append(buf)
     return chunks
 
+
+def stream_deltas(text):
+    ''' HA 流式协议：首帧只带 role 开一条消息，之后只带 content 追加 '''
+    yield {'role': 'assistant'}
+    for chunk in split_stream_chunks(text):
+        yield {'content': chunk}
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -68,6 +76,7 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
         self.entity_assistant = EntityAssistant(hass, entry.options)
         self._last_text = ''
         self._last_reply = ''
+        self._stream_error = None
         # 新版 HA 支持流式回复，旧版忽略该属性即可
         self._attr_supports_streaming = True
 
@@ -92,6 +101,7 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
         return {
             'last_text': self._last_text,
             'reply': self._last_reply,
+            'stream_error': self._stream_error,
         }
 
     def _speech_parts(self, intent_response):
@@ -115,8 +125,8 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
             return None
 
         async def _delta():
-            for chunk in split_stream_chunks(reply):
-                yield {'role': 'assistant', 'content': chunk}
+            for delta in stream_deltas(reply):
+                yield delta
                 await asyncio.sleep(0)
 
         try:
@@ -125,9 +135,11 @@ class ConversationAssistantAgent(conversation.ConversationEntity):
             result = build(user_input, chat_log)
             if inspect.isawaitable(result):
                 result = await result
-        except Exception:  # noqa: BLE001 - 流式失败不影响整段回复
+        except Exception as err:  # noqa: BLE001 - 流式失败不影响整段回复
+            self._stream_error = f'{type(err).__name__}: {err}'
             _LOGGER.debug('流式输出失败，回退整段回复', exc_info=True)
             return None
+        self._stream_error = None
 
         # 流式只带文本，这里补回实体数据，前端仍能看到被控制的设备
         try:
