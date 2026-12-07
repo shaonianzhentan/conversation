@@ -191,7 +191,6 @@ CONTROLLABLE_DOMAINS = (
 NUMBER_RE = re.compile(r'\d+')
 PERCENT_RE = re.compile(r'(\d+)\s*%')
 TRACK_RE = re.compile(r'(上|下)(一|1)(曲|首|个)')
-WECHAT_RE = re.compile(r'微信定位(\d+\.\d+),(\d+\.\d+)')
 LIGHT_COLOR_RE = re.compile(LIGHT_COLOR_PATTERN)
 VOLUME_DOWN_RE = re.compile('|'.join((
     r'声音小点', r'小点声音', r'小一点声音', r'声音小一点',
@@ -429,11 +428,6 @@ class ConversationAssistant():
 
         # 追问：「再亮一点」「关掉它」
         result = await self.follow_up_match(text)
-        if result is not None:
-            return self.intent_result(result)
-
-        # 微信位置匹配
-        result = await self.wechat_match(text)
         if result is not None:
             return self.intent_result(result)
 
@@ -910,28 +904,6 @@ class ConversationAssistant():
                 result.append(f'关闭{item["name"]}')
             if result:
                 return '、'.join(result)
-
-    async def wechat_match(self, text):
-        findX = WECHAT_RE.findall(text)
-        if len(findX) > 0:
-            if not self.hass.states.async_all():
-                return None
-            location = findX[0]
-            latitude = location[0]
-            longitude = location[1]
-            var_str = '{% set location = { "latitude": ' + \
-                latitude + ', "longitude": ' + longitude + ' } %}'
-            result = await self.template(var_str + '''{% set state = closest(location.latitude,location.longitude, states) %}
-距离最近的实体【{{ state.name }}】
-距离【{{ state.name }}】{{ distance(location.latitude,location.longitude, state) | round(2) }}公里''')
-            # 没有 home zone 时不拼家的距离，避免模板报错
-            home = self.hass.states.get('zone.home')
-            if home is not None:
-                home_name = home.attributes.get('friendly_name') or '家'
-                home_distance = await self.template(
-                    var_str + '{{ distance(location.latitude,location.longitude) | round(2) }}')
-                result += f'\n距离【{home_name}】{home_distance}公里'
-            return result
 
     # Remove the front and back punctuation marks
     def trim_char(self, text):
