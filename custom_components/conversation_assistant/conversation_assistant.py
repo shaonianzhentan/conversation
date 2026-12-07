@@ -16,6 +16,11 @@ _LOGGER = logging.getLogger(__name__)
 
 # 只读域：查询可以，绝不下发服务
 READONLY_DOMAINS = {name for name, caps in DOMAIN_CAPS.items() if caps['readonly']}
+# 天气意图关键词（命中即走天气播报，不看实体名）
+WEATHER_WORDS = (
+    '天气', '气温', '下雨', '下雪', '刮风', '风力', '雾霾',
+    '紫外线', '空气质量', '带伞', '穿什么', '冷不冷', '热不热', '湿度',
+)
 # 隐含意图（「屋里太暗了」→ 开灯）默认开启，改 False 可整体关掉
 IMPLIED_INTENT = True
 # 抱怨式表达：不当成「调亮度/调温」，交给隐含意图
@@ -506,6 +511,11 @@ class ConversationAssistant():
         if result is not None:
             return self.intent_result(result)
 
+        # 天气
+        result = await self.weather_match(text)
+        if result is not None:
+            return self.intent_result(result)
+
         # 只读查询
         result = await self.query_match(text)
         if result is not None:
@@ -691,6 +701,94 @@ class ConversationAssistant():
             self.call_service(service, data)
         speech = '、'.join(pending.get('speech') or []) or '好的，已执行'
         return self.intent_result(speech, {'entities': pending.get('entities') or []})
+
+    async def weather_match(self, text):
+        ''' 天气查询：「今天天气怎么样」「明天要下雨吗」「湿度多少」 '''
+        if not any(word in text for word in WEATHER_WORDS):
+            return None
+        # 句子里已经点名了别的设备（空调湿度、加湿器），交给设备路径
+        if any(entity.get('domain') not in ('weather', None)
+               for entity in self.semantic.entities):
+            return None
+
+        states = [state for state in self.hass.states.async_all()
+                  if state.entity_id.startswith('weather.')
+                  and state.state not in ('unavailable', 'unknown')]
+        if not states:
+            return None
+
+        # 先按区域收敛
+        areas = await self.semantic.find_areas(text)
+        if areas:
+            ids = set()
+            for area in areas:
+                for item in await self.semantic.findAll_entity(area, ''):
+                    ids.add(item.get('id'))
+            matched = [state for state in states if state.entity_id in ids]
+            if matched:
+                states = matched
+
+        # 再说实体名（「家里的天气」）
+        for entity in self.semantic.entities:
+            if entity.get('domain') != 'weather':
+                continue
+            matched = [state for state in states
+                       if state.entity_id == entity.get('entity_id')]
+            if matched:
+                states = matched
+                break
+
+        if len(states) > 1:
+            names = [state.attributes.get('friendly_name') or state.entity_id
+                     for state in states[:3]]
+            return f'有多个天气实体：{"、".join(names)}，你想查哪个？'
+
+        state = states[0]
+        attributes = state.attributes
+        name = attributes.get('friendly_name') or '天气'
+        unit = attributes.get('temperature_unit') or '°C'
+        parts = [f'{name}{WEATHER_STATE.get(state.state, state.state)}']
+
+        temperature = attributes.get('temperature')
+        if temperature is not None:
+            parts.append(f'现在{temperature}{unit}')
+
+        humidity = attributes.get('humidity')
+        if humidity is not None and ('湿度' in text or '潮' in text):
+            parts.append(f'湿度{humidity}%')
+
+        metrics = (
+            ('wind_speed', '风速', attributes.get('wind_speed_unit') or ''),
+            ('pressure', '气压', attributes.get('pressure_unit') or ''),
+            ('visibility', '能见度', attributes.get('visibility_unit') or ''),
+            ('uv_index', '紫外线', ''),
+            ('dew_point', '露点', unit),
+        )
+        for key, label, suffix in metrics:
+            if label in text and attributes.get(key) is not None:
+                parts.append(f'{label}{attributes[key]}{suffix}')
+
+        want_forecast = any(word in text for word in
+                            ('明天', '后天', '未来', '预报', '带伞', '穿什么'))
+        if want_forecast:
+            forecast = await self.async_forecast(state.entity_id, attributes)
+            for index, item in enumerate(forecast[:2]):
+                date = '明天' if index == 0 else '后天'
+                condition = WEATHER_STATE.get(item.get('condition'), item.get('condition'))
+                message = f'{date}{condition}'
+                if item.get('temperature') is not None:
+                    message += f'最高{item["temperature"]}{unit}'
+                if item.get('templow') is not None:
+                    message += f'最低{item["templow"]}{unit}'
+                if item.get('precipitation_probability') is not None:
+                    message += f'降水概率{item["precipitation_probability"]}%'
+                parts.append(message)
+        elif '雨' in text and state.state not in (
+                'rainy', 'pouring', 'lightning', 'lightning-rainy',
+                'snowy', 'snowy-rainy'):
+            parts.append('现在没在下雨')
+
+        return '，'.join(parts)
 
     async def query_match(self, text):
         ''' 只读查询：绝不发服务 '''
