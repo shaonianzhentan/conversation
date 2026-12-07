@@ -53,9 +53,11 @@ ACTION_WORD = {}
 for _word, _action in ACTION_WORDS:
     ACTION_WORD.setdefault(_action, _word)
 # 危险动作确认只认整句确认词，避免「对，是卧室灯」误触发
-STRICT_CONFIRM = ('确认', '确定', '确认执行', '执行吧', '执行', '就这个', '没错',
-                  '好的', '好', '可以', '行', '嗯')
-# 会话上下文有效期（秒）：待确认动作与待澄清设备超时自动作废
+# 只做整句比对，句子里多带设备名/纠正内容的都不算确认
+STRICT_CONFIRM = ('确认', '确定', '确认执行', '是的', '对', '对呀', '没错', '就这个',
+                  '没问题', '执行吧', '执行', '好的', '好', '可以', '行', '嗯',
+                  '开', '关', '就这样')
+# 会话上下文有效期（秒）：待确认动作、待澄清设备、上一轮实体超时全部作废
 CONTEXT_TTL = 300
 
 # 天气状态中文说法统一放在 state_text 模块里
@@ -507,6 +509,10 @@ class ConversationAssistant():
         self._last_action = None
         self._pending = None
         self._clarify = None
+        # 本轮提示：「旧动作已取消」「上下文已过期」
+        self._note = None
+        self._expired = []
+        self._expired_names = []
         # 每个会话独立上下文（按 conversation_id 区分），最多保留 32 个
         self._contexts = {}
         self._contexts_limit = 32
@@ -528,9 +534,19 @@ class ConversationAssistant():
     # 取/存会话上下文：待确认动作、上一轮动作、上一轮实体、待澄清设备
     def _load_context(self, key):
         ctx = self._contexts.get(key) or {}
-        # 超时的待确认/待澄清作废，避免隔很久说「确认」还执行旧动作
+        # 超时整条作废：避免隔很久说「确认」执行旧动作、或「把门打开」沿用旧实体
+        self._expired = []
+        self._expired_names = []
         if ctx and time.time() - ctx.get('ts', 0) > CONTEXT_TTL:
-            ctx = dict(ctx, pending=None, clarify=None)
+            if ctx.get('pending'):
+                self._expired.append('pending')
+            clarify = ctx.get('clarify') or {}
+            if clarify:
+                self._expired.append('clarify')
+                for item in (clarify.get('all') or clarify.get('candidates') or []):
+                    if item.get('name'):
+                        self._expired_names.append(item['name'])
+            ctx = {}
         self._pending = ctx.get('pending')
         self._last_entities = ctx.get('last_entities') or []
         self._last_action = ctx.get('last_action')
@@ -608,6 +624,17 @@ class ConversationAssistant():
         return None
 
     async def _async_process(self, text):
+        ''' 处理一轮，顺手把「旧动作已取消」这类提示补进播报 '''
+        self._note = None
+        response = await self._process_once(text)
+        note, self._note = self._note, None
+        if not note:
+            return response
+        speech = self._speech_of(response)
+        merged = f'{speech}（{note}）' if speech else note
+        return self.intent_result(merged, self._extra_of(response))
+
+    async def _process_once(self, text):
         normalized = normalize(text)
         if normalized.cancel:
             self._pending = None
@@ -630,14 +657,25 @@ class ConversationAssistant():
             if resolved is not None:
                 text, intent = resolved
 
+        # 上下文过期后还接着说名字/确认：明确告诉用户旧动作已不作数
+        if self._expired and intent.action is None and not intent.query:
+            if 'pending' in self._expired and self._is_strict_confirm(text):
+                self._expired = []
+                return self.intent_result('之前那个操作已经过期了，再说一遍要做什么吧')
+            if 'clarify' in self._expired and len(text.strip()) <= 6 \
+                    and any(name in text for name in self._expired_names):
+                self._expired = []
+                return self.intent_result('刚才那个操作已经过期了，再说一遍要做什么吧')
+        self._expired = []
+
         # 有等待确认的动作时，只有整句确认词才执行（「对，是卧室灯」不算）
         if self._pending is not None:
-            if normalized.correction:
+            if normalized.correction or not self._is_strict_confirm(text):
+                label = (self._pending or {}).get('label') or ''
+                self._note = f'{label}的操作已取消' if label else '刚才那个操作已取消'
                 self._pending = None
-            elif self._is_strict_confirm(text):
-                return self._run_pending()
             else:
-                self._pending = None
+                return self._run_pending()
 
         # update cache data
         result = await self.semantic.update(text)
@@ -974,14 +1012,16 @@ class ConversationAssistant():
             })
 
         if danger:
+            label = '/'.join(danger_names)
             self._pending = {
                 'calls': danger,
                 'speech': danger_speech
-                or [f'{"/".join(danger_names)}已经准备就绪'],
+                or [f'{label}已经准备就绪'],
                 'entities': entities,
+                'label': label,
             }
             return self.intent_result(
-                f'要给{"/".join(danger_names)}执行这个操作，说「确认」我再动')
+                f'要给{label}执行这个操作，说「确认」我再动')
 
         if not calls:
             if speech:
@@ -1006,9 +1046,15 @@ class ConversationAssistant():
     def _is_strict_confirm(self, text):
         ''' 只有整句就是确认词才算确认，句子里带别的信息一律不算 '''
         cleaned = text.strip(' ，,。.！!？?　')
-        for tail in ('吧', '呀', '啊', '哦', '呢'):
-            if cleaned.endswith(tail) and len(cleaned) > len(tail):
-                cleaned = cleaned[:-len(tail)]
+        tails = ('一下', '吧', '呀', '啊', '哦', '呢', '嘛')
+        changed = True
+        while changed and cleaned:
+            changed = False
+            for tail in tails:
+                if cleaned.endswith(tail) and len(cleaned) > len(tail):
+                    cleaned = cleaned[:-len(tail)]
+                    changed = True
+                    break
         return cleaned in STRICT_CONFIRM
 
     @staticmethod
